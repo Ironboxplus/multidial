@@ -227,15 +227,20 @@ def parse_section_names(text: str, config: str) -> List[str]:
     return names
 
 
+def _sq(value) -> str:
+    """Single-quote a value for safe `sh -c` interpolation."""
+    return "'" + str(value).replace("'", "'\\''") + "'"
+
+
 def render(sec: Section) -> List[str]:
     """Render one Section into idempotent `uci` shell commands."""
     cmds = [f"uci set {sec.config}.{sec.name}={sec.stype}"]
     for opt, val in sec.options.items():
-        cmds.append(f"uci set {sec.config}.{sec.name}.{opt}='{val}'")
+        cmds.append(f"uci set {sec.config}.{sec.name}.{opt}={_sq(val)}")
     for opt, vals in sec.lists.items():
         cmds.append(f"uci -q delete {sec.config}.{sec.name}.{opt}")
         for v in vals:
-            cmds.append(f"uci add_list {sec.config}.{sec.name}.{opt}='{v}'")
+            cmds.append(f"uci add_list {sec.config}.{sec.name}.{opt}={_sq(v)}")
     return cmds
 
 

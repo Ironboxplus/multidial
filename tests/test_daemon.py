@@ -1332,7 +1332,7 @@ class TestStickyApi:
         d, r = _sticky_daemon()
         status, _, body = route(d, "POST", "/api/sticky", json.dumps({"sticky_ranges": []}))
         assert status == 200
-        assert "uci set multidial.globals.sticky_ranges=''" in r.commands
+        assert "uci set multidial.globals.sticky_ranges='none'" in r.commands
         assert json.loads(body)["service"]["ranges"] == []
 
     @pytest.mark.parametrize("payload", [
@@ -1409,3 +1409,96 @@ class TestSingleDialReauth:
         t.calls.clear()
         d.reauth_dial("dial1")
         assert t.calls == []
+
+
+class TestAuditRegressionFixes:
+    def test_non_contiguous_dial6_uses_real_mwan3_fwmark(self):
+        seen = []
+
+        class RecordingTransport(FakeTransport):
+            def get(self, url, device, timeout=6, fwmark=0):
+                seen.append((device, fwmark))
+                return super().get(url, device, timeout=timeout, fwmark=fwmark)
+
+        r = FakeRunner()
+        r.responses["uci show mwan3"] = (0, _sfx("uci_mwan3.txt"))
+        t = RecordingTransport()
+        d = _daemon(runner=r, transport=t)
+        d.control.register("dial6", account="acct_a", slot=6, index=2)
+        d.tick()
+        dial6_marks = [m for dev, m in seen if dev == "dial6"]
+        assert dial6_marks and all(m == 0x500 for m in dial6_marks)
+
+    def test_rotate_mac_uses_incremental_reload_and_validates_before_persist(self):
+        from multidial.config import ConfigError
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        r.commands.clear()
+        d.rotate_mac("dial1")
+        assert "ubus call network reload" in r.commands
+        assert "/etc/init.d/network reload" not in r.commands
+
+        for _ in range(13):
+            d.rotate_mac("dial1")
+        assert d.control.get_rotation("dial1") == 14
+        r.commands.clear()
+        with pytest.raises(ConfigError):
+            d.rotate_mac("dial1")
+        assert d.control.get_rotation("dial1") == 14
+        assert r.commands == []
+        d.tick()
+
+    def test_disabled_account_stops_dials_and_excludes_from_autorate_heal(self):
+        r = FakeRunner(mwan3=MWAN3_SHOW + MWAN3_RULES_SHOW)
+        t = FakeTransport()
+        d = _daemon(runner=r, transport=t)
+        d.tick()
+        r.commands.clear()
+        t.calls.clear()
+        r.responses["uci show multidial"] = (
+            0, MULTIDIAL_SHOW + "multidial.acct_a.enabled='0'\n"
+        )
+        r.responses["uci -q show sqm.dial0"] = (0, "sqm.dial0=queue\n")
+        r.responses["uci -q show cake-autorate.dial0"] = (0, "cake-autorate.dial0=cake_autorate\n")
+        r.responses["uci -q show sqm.dial1"] = (0, "sqm.dial1=queue\n")
+        r.responses["uci -q show cake-autorate.dial1"] = (0, "cake-autorate.dial1=cake_autorate\n")
+        r.responses[sqm.STATUS_PS_CMD] = (0, "100 root cake-autorate.sh /etc/cake-autorate/config.dial2.sh\n")
+
+        d.tick()
+        assert "mwan3 interface dial0 down" in r.commands
+        assert "mwan3 interface dial1 down" in r.commands
+        assert t.calls == []
+        assert "/etc/init.d/cake-autorate start" not in r.commands
+        snap = d.snapshot()
+        assert snap["aggregate"]["online"] == 0
+        assert all(x["stopped"] and x["detail"] == "account disabled" for x in snap["dials"])
+
+        r.commands.clear()
+        r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
+        d.tick()
+        assert "mwan3 interface dial0 up" in r.commands
+        assert "mwan3 interface dial1 up" in r.commands
+        assert len(t.calls) >= 2
+
+    def test_heal_dead_autorate_skips_operator_stopped_dial(self):
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        d.stop_dial("dial1")
+        r.commands.clear()
+        for dev in ("dial0", "dial1"):
+            r.responses[f"uci -q show sqm.{dev}"] = (0, f"sqm.{dev}=queue\n")
+            r.responses[f"uci -q show cake-autorate.{dev}"] = (0, f"cake-autorate.{dev}=cake_autorate\n")
+        r.responses[sqm.STATUS_PS_CMD] = (0, "100 root cake-autorate.sh /etc/cake-autorate/config.dial0.sh\n")
+        d.tick()
+        assert "/etc/init.d/cake-autorate start" not in r.commands
+
+    def test_power_off_stops_cake_autorate(self):
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        r.commands.clear()
+        d.set_power(False)
+        assert "/etc/init.d/mwan3 stop" in r.commands
+        assert "/etc/init.d/cake-autorate stop 2>/dev/null || true" in r.commands

@@ -216,3 +216,30 @@ class TestValidateUpdate:
             sticky.validate_update({}, False)
         with pytest.raises(ValueError):
             sticky.validate_update({"bogus": 1}, False)
+
+
+class TestIfaceMarks:
+    def test_non_contiguous_slots_map_by_mwan3_order(self):
+        uci = _fx("uci_mwan3.txt")
+        marks = sticky.parse_iface_marks(uci)
+        assert marks == {
+            "dial0": 0x100,
+            "dial1": 0x200,
+            "dial2": 0x300,
+            "dial3": 0x400,
+            "dial6": 0x500,
+        }
+
+    def test_leading_native_wan_and_custom_mmx_mask(self):
+        uci = (
+            "mwan3.globals=globals\n"
+            "mwan3.globals.mmx_mask='0x00F0'\n"
+            "mwan3.wan=interface\n"
+            "mwan3.dial0=interface\n"
+            "mwan3.dial6=interface\n"
+        )
+        assert sticky.parse_iface_marks(uci) == {
+            "wan": 0x10,
+            "dial0": 0x20,
+            "dial6": 0x30,
+        }

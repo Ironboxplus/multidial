@@ -44,6 +44,11 @@ MAX_MAC_SLOT = 0xFE
 # keeps slot s rotation r collision-free against any other (slot, rotation) for
 # slots < 0x10 (we never run that many concurrent dials).
 MAC_ROT_STRIDE = 0x10
+# OpenWrt `uci set pkg.sec.opt=''` DELETES the option instead of storing an
+# empty string, which would make `_parse_cidr_list` fall back to defaults on
+# the next reload. Persist this sentinel when the user intentionally clears a
+# CIDR list so an explicit empty list survives `uci commit` / daemon restarts.
+EMPTY_LIST_SENTINEL = "none"
 
 
 def rotated_macaddr(glb: "Globals", slot: int, rotation: int = 0) -> str:
@@ -161,12 +166,13 @@ def _parse_dns_rebind_domains(val) -> List[str]:
 
 
 def _parse_cidr_list(val, default) -> List[str]:
-    """Split a CIDR list; absent uses `default`, explicit blank disables."""
+    """Split a CIDR list; absent uses `default`, explicit blank or 'none' disables."""
     if val is None:
         return list(default)
-    if not str(val).strip():
+    s = str(val).strip()
+    if not s or s.lower() == EMPTY_LIST_SENTINEL:
         return []
-    return [p.strip() for p in re.split(r"[,\s]+", str(val).strip()) if p.strip()]
+    return [p.strip() for p in re.split(r"[,\s]+", s) if p.strip()]
 
 
 def normalize_cidr(val: str) -> str:

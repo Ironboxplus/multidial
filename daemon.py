@@ -15,7 +15,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from . import dns, sqm, sticky
-from .config import ConfigError, MultidialConfig, Globals, rotated_macaddr
+from .config import ConfigError, EMPTY_LIST_SENTINEL, MultidialConfig, Globals, rotated_macaddr
 from .dialer import Dialer, AuthOutcome, NetStatus, DialResult
 from .state import ControlStore, History
 from .uci_sync import (
@@ -73,6 +73,10 @@ class Daemon:
         self.log_buffer = log_buffer
 
         self._lock = threading.Lock()
+        # Serializes UCI / system-command mutations across HTTP threads and the
+        # background tick() loop so two threads never interleave writes into
+        # OpenWrt's shared /tmp/.uci staging directory.
+        self._uci_lock = threading.RLock()
         self._stop = threading.Event()
         # Event-driven apply: a config-mutating API call sets this so the run loop
         # wakes and reconciles immediately, instead of the loop busy-polling. The
@@ -92,6 +96,10 @@ class Daemon:
         self._dial_stats: Dict[str, dict] = {}  # dev -> {reauth, down, last_reauth_ts, last_down_ts}
         self._force_sqm_apply = False
         self._last_sqm_heal_ts = 0.0  # throttles cake-autorate liveness heals
+        # Real mwan3 interface fwmarks parsed from `uci show mwan3` (1-based
+        # interface order, handling slot gaps like dial0..3,dial6 -> 0x100..0x500).
+        self._iface_marks: Dict[str, int] = {}
+        self._marks_dirty = True
 
     def log(self, *parts) -> None:
         """Fan log lines out to the injected logger AND the rotating buffer."""
@@ -212,77 +220,64 @@ class Daemon:
             self._apply_dial_teardown()  # ONE restart for the whole scale-down
         return removed
 
-    def reconcile_if_changed(self, cfg: MultidialConfig, raw_text: str) -> bool:
-        if raw_text == self._last_config_text:
-            return False
-        existing = self.existing_sections()
-        # Snapshot the LIVE mwan3 rule content BEFORE any write, so we can tell
-        # whether reconcile actually changes the rule set/content and thus needs a
-        # mwan3 restart to take effect (name-only diffing missed content edits like
-        # a changed sticky timeout, a shrunk range list, or sticky being disabled).
+    def _refresh_iface_marks(self) -> Dict[str, int]:
+        """Resolve real mwan3 interface fwmarks from live `uci show mwan3`."""
         _, mwan3_text = self.runner.run("uci show mwan3")
-        added = self._provision_new(cfg, existing.get("network", []))
-        self._deprovision_excess(cfg)
-        specs = self._registered_specs(cfg)
-        rules_changed = bool(specs) and (
-            self._desired_rule_kv(cfg) != self._managed_rule_kv(mwan3_text)
-        )
-        # Compare EVERY tracker setting (timeout/interval/down/... and track_ip),
-        # not just the target list: mwan3track reads all of them once at start,
-        # so any edit needs the per-dial tracker respawn below to take effect.
-        live_tracking = self._managed_tracking(mwan3_text)
-        tracking_changed = any(
-            dev in live_tracking and any(
-                live_tracking[dev].get(key) != value for key, value in want.items()
+        marks = sticky.parse_iface_marks(mwan3_text)
+        with self._lock:
+            self._iface_marks = marks
+            self._marks_dirty = False
+        return marks
+
+    def _fwmark_for(self, device: str) -> Optional[int]:
+        with self._lock:
+            return self._iface_marks.get(device)
+
+    def reconcile_if_changed(self, cfg: MultidialConfig, raw_text: str) -> bool:
+        with self._uci_lock:
+            if raw_text == self._last_config_text:
+                return False
+            existing = self.existing_sections()
+            _, mwan3_text = self.runner.run("uci show mwan3")
+            added = self._provision_new(cfg, existing.get("network", []))
+            self._deprovision_excess(cfg)
+            specs = self._registered_specs(cfg)
+            rules_changed = bool(specs) and (
+                self._desired_rule_kv(cfg) != self._managed_rule_kv(mwan3_text)
             )
-            for dev, want in self._desired_tracking(cfg, specs).items()
-        )
-        # additive: (re)create desired sections, NEVER delete (a lower count is a
-        # no-op on the router; removal is an explicit decommission_dial()).
-        for cmd in reconcile(specs, cfg.globals, existing):
-            self.runner.run(cmd)
-        if added:
-            # Register the brand-new section(s) with netifd via the INCREMENTAL
-            # reload (`ubus call network reload`) instead of the heavy
-            # `/etc/init.d/network reload`. The init-script reload re-runs
-            # board/switch setup and can bounce siblings + the EasyTier overlay;
-            # the ubus reload only applies the config delta — it learns the new
-            # sections and starts ONLY the changed dial, leaving running dials and
-            # tun0 untouched (verified live: tun0 IP + dial0 204 + overlay peer all
-            # survived a reload). Then `ifup` just the new dial: its iface-up
-            # hotplugs (11-sqm, 15-mwan3) wire SQM + per-iface mwan3 tracking for
-            # that one port. mwan3 is still restarted so the load-balancer picks up
-            # the new member (balancer rules are rebuilt across the full member set).
-            self.runner.run("ubus call network reload")
-            for dev in sorted(added):
-                self.runner.run(f"ifup {dev}")
-            self.runner.run("/etc/init.d/mwan3 restart")
-            self._enforced_stopped.clear()
-        elif rules_changed:
-            # No new dial (so no session-bouncing network reload/ifup), but the
-            # mwan3 rule set/content changed — first rollout of the intranet sticky
-            # rules, a range/timeout edit, or sticky being disabled. Activate with a
-            # lone mwan3 restart AFTER the UCI writes (a scale-down teardown restart,
-            # if any, ran against the pre-write config), so the new routing takes
-            # effect without disturbing running dials.
-            self.runner.run("/etc/init.d/mwan3 restart")
-            self.log("mwan3 rules updated (sticky/intranet) — restarted")
-        elif tracking_changed:
-            # mwan3track reads track_ip only once when its process starts.  Do
-            # not run `/etc/init.d/mwan3 reload`: this build implements reload
-            # as a full stop/start that tears down routing tables for ~2 s.
-            # Signal only the six procd tracker instances; procd respawns each
-            # against the freshly committed UCI while policies/routes and the
-            # dial interfaces remain continuously live.
-            for spec in specs:
-                self.runner.run(self._mwan3_tracker_reload_cmd(spec.device))
-            self.log("mwan3 tracking settings updated — trackers respawning")
-        for cmd in dns.reconcile_cmds(cfg.globals):
-            self.runner.run(cmd)
-        self._last_config_text = raw_text
-        self._reconcile_count += 1
-        self.log(f"reconciled: {len(specs)} dial(s), added={len(added)}")
-        return True
+            live_tracking = self._managed_tracking(mwan3_text)
+            tracking_changed = any(
+                dev in live_tracking and any(
+                    live_tracking[dev].get(key) != value for key, value in want.items()
+                )
+                for dev, want in self._desired_tracking(cfg, specs).items()
+            )
+            for cmd in reconcile(specs, cfg.globals, existing):
+                self.runner.run(cmd)
+            if added:
+                self.runner.run("ubus call network reload")
+                for dev in sorted(added):
+                    self.runner.run(f"ifup {dev}")
+                self.runner.run("/etc/init.d/mwan3 restart")
+                with self._lock:
+                    self._enforced_stopped.clear()
+            elif rules_changed:
+                self.runner.run("/etc/init.d/mwan3 restart")
+                with self._lock:
+                    self._enforced_stopped.clear()
+                self.log("mwan3 rules updated (sticky/intranet) — restarted")
+            elif tracking_changed:
+                for spec in specs:
+                    self.runner.run(self._mwan3_tracker_reload_cmd(spec.device))
+                self.log("mwan3 tracking settings updated — trackers respawning")
+            for cmd in dns.reconcile_cmds(cfg.globals):
+                self.runner.run(cmd)
+            with self._lock:
+                self._marks_dirty = True
+            self._last_config_text = raw_text
+            self._reconcile_count += 1
+            self.log(f"reconciled: {len(specs)} dial(s), added={len(added)}")
+            return True
 
     @staticmethod
     def _managed_tracking(mwan3_text: str) -> Dict[str, Dict[str, object]]:
@@ -387,68 +382,45 @@ class Daemon:
             return True
         return False
 
-    def _provision_sqm(self, specs: List, glb: Globals) -> None:
-        """Give every registered dial its own CAKE shaper + cake-autorate loop.
+    def _provision_sqm(self, specs: List, glb: Globals,
+                       disabled_accounts: Optional[set] = None) -> None:
+        with self._uci_lock:
+            force_apply = self._force_sqm_apply
+            self._force_sqm_apply = False
+            if not glb.enabled or not glb.sqm:
+                return
+            pending = [s for s in specs if self._sqm_needs_provision(s)]
+            if not pending:
+                if force_apply and specs:
+                    for cmd in sqm.apply_cmds():
+                        self.runner.run(cmd)
+                    self.log(f"sqm services reapplied: {len(specs)} dial(s)")
+                elif specs:
+                    self._heal_dead_autorate(specs, disabled_accounts=disabled_accounts)
+                return
+            for cmd in sqm.provision_cmds(pending, glb):
+                self.runner.run(cmd)
+            for cmd in sqm.apply_cmds():
+                self.runner.run(cmd)
+            for s in pending:
+                self.control.set_sqm_provisioned(s.device, True)
+            self.log(f"sqm provisioned: {len(pending)} dial(s)")
 
-        Default-on (`globals.sqm`). Idempotent and cheap: never-provisioned dials
-        are applied immediately, while already-provisioned dials only run two UCI
-        existence checks (`sqm.<dial>` and `cake-autorate.<dial>`). The services
-        restart only when a dial is new or drifted — so steady-state does not
-        churn SQM/cake-autorate, but manual config deletion is repaired.
-
-        Gated on the master switch too: when multidial is powered off
-        (`globals.enabled=0`) we must NOT start shapers — the system is meant to
-        be dormant (mwan3 stopped, native single-WAN fallback).
-
-        HNAT/offload is a persistent system setting (turboacc
-        `fastpath_mh_eth_hnat=0`), NOT managed here; `sqm_status` only reports it
-        so the UI warns if it's ever re-enabled.
-        """
-        force_apply = self._force_sqm_apply
-        self._force_sqm_apply = False
-        if not glb.enabled or not glb.sqm:
+    def _heal_dead_autorate(self, specs: List,
+                            disabled_accounts: Optional[set] = None) -> None:
+        disabled = disabled_accounts or set()
+        active_specs = [
+            s for s in specs
+            if not self.control.is_stopped(s.device)
+            and s.account_name not in disabled
+        ]
+        if not active_specs:
             return
-        pending = [s for s in specs if self._sqm_needs_provision(s)]
-        if not pending:
-            if force_apply and specs:
-                for cmd in sqm.apply_cmds():
-                    self.runner.run(cmd)
-                self.log(f"sqm services reapplied: {len(specs)} dial(s)")
-            elif specs:
-                self._heal_dead_autorate(specs)
-            return
-        for cmd in sqm.provision_cmds(pending, glb):
-            self.runner.run(cmd)
-        for cmd in sqm.apply_cmds():
-            self.runner.run(cmd)
-        for s in pending:
-            self.control.set_sqm_provisioned(s.device, True)
-        self.log(f"sqm provisioned: {len(pending)} dial(s)")
-
-    def _heal_dead_autorate(self, specs: List) -> None:
-        """Respawn a provisioned dial's cake-autorate loop that silently died.
-
-        UCI-drift detection (`_sqm_needs_provision`) can't catch this: the
-        `sqm.<dial>` / `cake-autorate.<dial>` SECTIONS are all present, but the
-        running loop for one dial is gone. At the last restart that dial's
-        instance lost cake-autorate's `verify_ifs_up` race — its shaper iface or
-        ingress IFB (`ifb4<dial>`) wasn't up yet, so the instance self-terminated
-        — and the launcher never respawns a dead loop. That dial's CAKE shaper is
-        then frozen at its base rate with cake-autorate no longer floating it by
-        latency (the "SQM not applied" symptom), while its siblings keep adapting.
-
-        Detect it from `ps` (same read the `/api/sqm` status uses), but ONLY when
-        at least one sibling loop is visibly running — an all-empty read means
-        "not started yet / ps unavailable", which the normal provision + apply
-        path owns, so a cold start never thrash-restarts. Bounce cake-autorate to
-        bring the missing loop back, throttled by SQM_HEAL_COOLDOWN so a dial that
-        genuinely can't come up can't bounce the healthy siblings every tick.
-        """
         _, ps_out = self.runner.run(sqm.STATUS_PS_CMD)
         live = sqm.parse_autorate_pids(ps_out)
         if not live:
-            return  # nothing running to compare against -> not a partial failure
-        missing = [s.device for s in specs if s.device not in live]
+            return
+        missing = [s.device for s in active_specs if s.device not in live]
         if not missing:
             return
         now = self.clock()
@@ -492,7 +464,9 @@ class Daemon:
     def _note_transition(self, spec, online_now: bool, detail: str) -> None:
         """Record an online<->offline flip in history (first sight = baseline)."""
         dev = spec.device
-        prev = self._prev_online.get(dev)
+        with self._lock:
+            prev = self._prev_online.get(dev)
+            self._prev_online[dev] = online_now
         if prev is not None and prev != online_now:
             kind = "up" if online_now else "down"
             self.history.record(dev, spec.account_userid, kind, self.clock(), detail)
@@ -500,70 +474,55 @@ class Daemon:
                 st = self._stat(dev)
                 st["down"] += 1
                 st["last_down_ts"] = self.clock()
-            # Attributable log line (dial + account userid) so a drop points at
-            # the account, not just the dial — fixes "看不出哪个号掉 / log 太少".
             self.log(f"{dev} ({spec.account_userid}) {kind} ({detail})")
-        self._prev_online[dev] = online_now
 
     def _enforce_admin_state(self, dev: str, stopped: bool) -> None:
-        """Keep mwan3 routing in sync with the stop flag, idempotently.
-
-        A stopped dial must be taken out of mwan3 (its track pings the gateway,
-        which still answers while captive/blocked — so mwan3 alone would keep
-        routing through a dead dial). `_enforced_stopped` makes this a no-op once
-        applied, and is cleared on mwan3 restart so we re-assert.
-        """
-        if stopped and dev not in self._enforced_stopped:
-            self.runner.run(f"mwan3 interface {dev} down")
-            self._enforced_stopped.add(dev)
-        elif not stopped and dev in self._enforced_stopped:
-            self.runner.run(f"mwan3 interface {dev} up")
-            self._enforced_stopped.discard(dev)
+        with self._uci_lock:
+            with self._lock:
+                enforced = dev in self._enforced_stopped
+            if stopped and not enforced:
+                self.runner.run(f"mwan3 interface {dev} down")
+                with self._lock:
+                    self._enforced_stopped.add(dev)
+            elif not stopped and enforced:
+                self.runner.run(f"mwan3 interface {dev} up")
+                with self._lock:
+                    self._enforced_stopped.discard(dev)
 
     def _prune_state(self, planned: set) -> None:
-        """Drop in-memory state for dials no longer in the plan.
-
-        Without this, shrinking the dial count leaves a ghost dial in the
-        snapshot (the daemon kept its last-seen entry in `_dials`), so the web UI
-        keeps showing e.g. dial2 after the count goes 3 -> 2.
-        """
         with self._lock:
             for dev in [d for d in self._dials if d not in planned]:
                 del self._dials[dev]
-            # _dial_stats is read on the HTTP thread (snapshot) and popped by
-            # _teardown_dial (also HTTP thread) — rebuild it UNDER the lock so a
-            # concurrent pop can't trip "dict changed size during iteration".
             self._dial_stats = {d: v for d, v in self._dial_stats.items() if d in planned}
-        self._prev_online = {d: v for d, v in self._prev_online.items() if d in planned}
-        self._enforced_stopped &= planned
-        self._auth_backoff = {d: v for d, v in self._auth_backoff.items() if d in planned}
+            self._prev_online = {d: v for d, v in self._prev_online.items() if d in planned}
+            self._enforced_stopped &= planned
+            self._auth_backoff = {d: v for d, v in self._auth_backoff.items() if d in planned}
 
     # --- login backoff (禁止频繁登陆) -----------------------------------
     def _auth_allowed(self, dev: str, now: float) -> bool:
-        bo = self._auth_backoff.get(dev)
+        with self._lock:
+            bo = self._auth_backoff.get(dev)
         return bo is None or now >= bo["next_ts"]
 
     def _auth_wait(self, dev: str, now: float) -> int:
-        bo = self._auth_backoff.get(dev)
+        with self._lock:
+            bo = self._auth_backoff.get(dev)
         return max(0, int(bo["next_ts"] - now)) if bo else 0
 
     def _backoff_after_fail(self, dev: str, now: float) -> float:
-        fails = self._auth_backoff.get(dev, {}).get("fails", 0) + 1
-        delay = min(_AUTH_BACKOFF_BASE * (2 ** (fails - 1)), _AUTH_BACKOFF_CAP)
-        self._auth_backoff[dev] = {"fails": fails, "next_ts": now + delay}
+        with self._lock:
+            fails = self._auth_backoff.get(dev, {}).get("fails", 0) + 1
+            delay = min(_AUTH_BACKOFF_BASE * (2 ** (fails - 1)), _AUTH_BACKOFF_CAP)
+            self._auth_backoff[dev] = {"fails": fails, "next_ts": now + delay}
         return delay
 
     def _backoff_clear(self, dev: str) -> None:
-        self._auth_backoff.pop(dev, None)
+        with self._lock:
+            self._auth_backoff.pop(dev, None)
 
     def _keep_one(self, spec, glb) -> DialResult:
-        """ensure_online() with a throttle: a captive dial whose auth keeps
-        failing is retried on an exponential backoff instead of every cycle, so
-        the daemon can never hammer the AC into an anti-abuse block. A black-holed
-        dial (probe NET_DOWN) is never logged into at all.
-        """
         dev = spec.device
-        dlr = Dialer(spec, glb, transport=self.transport)
+        dlr = Dialer(spec, glb, transport=self.transport, fwmark=self._fwmark_for(dev))
         probe = dlr.probe()
         now = self.clock()
         if probe.status == NetStatus.ONLINE:
@@ -571,7 +530,6 @@ class Daemon:
             return DialResult(device=dev, account_userid=spec.account_userid,
                               online=True, authed=False, detail=probe.detail)
         if probe.status != NetStatus.CAPTIVE:
-            # net_down / unknown: nothing to log in to (no auth, no hammer)
             return DialResult(device=dev, account_userid=spec.account_userid,
                               online=False, authed=False, detail=probe.detail)
         if not self._auth_allowed(dev, now):
@@ -599,18 +557,26 @@ class Daemon:
         self._prune_state(planned)
         if not cfg.globals.enabled:
             return
+        with self._lock:
+            need_marks = self._marks_dirty
+        if need_marks and specs:
+            self._refresh_iface_marks()
+        accounts_enabled = {a.name: a.enabled for a in cfg.accounts}
         for spec in specs:
             dev = spec.device
             if only is not None and dev != only:
                 continue
             ctl = self.control.get(dev)
-            self._enforce_admin_state(dev, ctl.stopped)
+            acct_enabled = accounts_enabled.get(spec.account_name, True)
+            effective_stopped = ctl.stopped or not acct_enabled
+            self._enforce_admin_state(dev, effective_stopped)
 
-            if ctl.stopped:
-                # deliberately offline: no probe, no auth, excluded from online
+            if effective_stopped:
+                detail = "stopped" if ctl.stopped else "account disabled"
                 self._set_dial(spec, online=False, authed=False, outcome=None,
-                               detail="stopped", stopped=True, mark=ctl.mark)
-                self._prev_online[dev] = False
+                               detail=detail, stopped=True, mark=ctl.mark)
+                with self._lock:
+                    self._prev_online[dev] = False
                 continue
 
             try:
@@ -638,7 +604,9 @@ class Daemon:
                 raise ConfigError("configure track_ips and probe_url before enabling active uplinks")
         self._cfg = cfg
         reconciled = self.reconcile_if_changed(cfg, raw)
-        self._provision_sqm(self._registered_specs(cfg), cfg.globals)
+        disabled_accounts = {a.name for a in cfg.accounts if not a.enabled}
+        self._provision_sqm(self._registered_specs(cfg), cfg.globals,
+                            disabled_accounts=disabled_accounts)
         self.keepalive(cfg)
         self._last_tick = self.clock()
         return reconciled
@@ -646,16 +614,13 @@ class Daemon:
     def run(self) -> None:
         self.log("multidial daemon start")
         while not self._stop.is_set():
+            self._apply_event.clear()
             try:
                 self.tick()
             except Exception as e:
                 self.log(f"tick error: {e}")
             interval = self._cfg.globals.interval if self._cfg else 20
-            # Event-driven idle: block until the next keepalive is due OR an API
-            # call requests an apply (config change) — no busy-polling, and a
-            # config edit takes effect at once instead of waiting out `interval`.
             self._apply_event.wait(interval)
-            self._apply_event.clear()
 
     def request_apply(self) -> None:
         """Ask the run loop to reconcile ASAP, off the caller's thread.
@@ -742,6 +707,8 @@ class Daemon:
     def force_reauth(self) -> dict:
         """Re-run keepalive immediately (e.g. user clicked re-auth)."""
         if self._cfg:
+            with self._lock:
+                self._marks_dirty = True
             self.keepalive(self._cfg)
         return self.snapshot()
 
@@ -752,6 +719,8 @@ class Daemon:
         still apply: a click can't hammer the AC for a dial it is blocking."""
         self._require_dial(device)
         if self._cfg:
+            with self._lock:
+                self._marks_dirty = True
             self.keepalive(self._cfg, only=device)
         return self.snapshot()
 
@@ -768,36 +737,32 @@ class Daemon:
             raise ValueError(f"unknown dial: {device}")
 
     def stop_dial(self, device: str) -> dict:
-        """Stop keeping a dial alive AND take it out of mwan3 routing.
-
-        The online count drops by one: a stopped dial is forced offline and
-        excluded from the aggregate. Persisted, so a restart won't resume it.
-        """
         self._require_dial(device)
-        self.control.set_stopped(device, True)
-        self.runner.run(f"mwan3 interface {device} down")
-        self._enforced_stopped.add(device)
-        with self._lock:
-            if device in self._dials:
-                self._dials[device]["online"] = False
-                self._dials[device]["stopped"] = True
-                self._dials[device]["detail"] = "stopped"
-        self._prev_online[device] = False
+        with self._uci_lock:
+            self.control.set_stopped(device, True)
+            self.runner.run(f"mwan3 interface {device} down")
+            with self._lock:
+                self._enforced_stopped.add(device)
+                if device in self._dials:
+                    self._dials[device]["online"] = False
+                    self._dials[device]["stopped"] = True
+                    self._dials[device]["detail"] = "stopped"
+                self._prev_online[device] = False
         self.history.record(device, self._userid_for(device), "stopped",
                             self.clock(), self.control.get(device).mark)
         self.log(f"{device} stopped by operator")
         return self.snapshot()
 
     def start_dial(self, device: str) -> dict:
-        """Resume keepalive + put the dial back into mwan3 routing."""
         self._require_dial(device)
-        self.control.set_stopped(device, False)
-        self.runner.run(f"mwan3 interface {device} up")
-        self._enforced_stopped.discard(device)
-        with self._lock:
-            if device in self._dials:
-                self._dials[device]["stopped"] = False
-                self._dials[device]["detail"] = "(re)starting"
+        with self._uci_lock:
+            self.control.set_stopped(device, False)
+            self.runner.run(f"mwan3 interface {device} up")
+            with self._lock:
+                self._enforced_stopped.discard(device)
+                if device in self._dials:
+                    self._dials[device]["stopped"] = False
+                    self._dials[device]["detail"] = "(re)starting"
         self.history.record(device, self._userid_for(device), "started",
                             self.clock(), "")
         self.log(f"{device} started by operator")
@@ -861,17 +826,13 @@ class Daemon:
         with self._lock:
             self._dials.pop(device, None)
             self._dial_stats.pop(device, None)  # under lock: snapshot/prune read it
-        self._prev_online.pop(device, None)
+            self._prev_online.pop(device, None)
         self.history.record(device, c.account, "removed", self.clock(), "")
         self.log(f"{device} decommissioned by operator")
         # account count changed -> let the next tick re-read cleanly
         self._last_config_text = None
 
     def _teardown_many(self, devices) -> List[str]:
-        """Tear down each device (skipping any whose slot can't be resolved),
-        WITHOUT the global re-apply. The caller batches `_apply_dial_teardown()`
-        once when the returned list is non-empty, so removing N dials costs ONE
-        mwan3/SQM restart, not N. Shared by scale-down and account deletion."""
         removed = []
         for dev in devices:
             try:
@@ -882,49 +843,41 @@ class Daemon:
         return removed
 
     def _apply_dial_teardown(self) -> None:
-        """One-shot re-apply after one or more `_teardown_dial` calls: re-attach
-        SQM shapers and rebuild the mwan3 balancer over the surviving members."""
         for cmd in sqm.deprovision_apply_cmds():
             self.runner.run(cmd)
         self.runner.run("/etc/init.d/mwan3 restart")
-        self._enforced_stopped.clear()
+        with self._lock:
+            self._enforced_stopped.clear()
+            self._marks_dirty = True
 
     def decommission_dial(self, device: str) -> dict:
-        """Explicitly remove ONE dial: ifdown, delete its UCI sections, forget it.
-
-        This is the sole single-dial deletion path — lowering the count never
-        reaches here. The owning account's `dials` is synced down so the slot
-        isn't recreated.
-        """
-        self._teardown_dial(device)
-        self._apply_dial_teardown()
+        with self._uci_lock:
+            self._teardown_dial(device)
+            self._apply_dial_teardown()
         return self.snapshot()
 
     # --- per-dial MAC rotation (recover a blocked dial) ----------------
     def rotate_mac(self, device: str) -> dict:
-        """Rotate one dial to a fresh MAC the campus AC has never blocked.
-
-        Bumps the persisted rotation counter, rewrites just this dial's macvlan
-        MAC, and re-ups only this dial (ifdown -> reload picks up the new MAC ->
-        ifup). Siblings are untouched. Persisted, so a reconcile won't revert it.
-        """
-        c = self.control.get(device)
-        if not c.provisioned or c.slot < 0:
-            raise ValueError(f"unknown dial: {device}")
-        slot = c.slot
-        rotation = self.control.bump_rotation(device)
-        glb = self._cfg.globals if self._cfg else Globals()
-        mac = rotated_macaddr(glb, slot, rotation)
-        self.runner.run(f"ifdown {device}")
-        self.runner.run(
-            f"uci set network.{dev_section_name(slot)}.macaddr={_sq(mac)}")
-        self.runner.run("uci commit network")
-        self.runner.run("/etc/init.d/network reload")
-        self.runner.run(f"ifup {device}")
-        with self._lock:
-            if device in self._dials:
-                self._dials[device]["macaddr"] = mac
-                self._dials[device]["detail"] = "MAC rotated"
+        self._require_dial(device)
+        with self._uci_lock:
+            c = self.control.get(device)
+            if not c.provisioned or c.slot < 0:
+                raise ValueError(f"unknown dial: {device}")
+            slot = c.slot
+            glb = self._cfg.globals if self._cfg else Globals()
+            next_rot = int(c.mac_rotation) + 1
+            mac = rotated_macaddr(glb, slot, next_rot)
+            rotation = self.control.bump_rotation(device)
+            self.runner.run(f"ifdown {device}")
+            self.runner.run(
+                f"uci set network.{dev_section_name(slot)}.macaddr={_sq(mac)}")
+            self.runner.run("uci commit network")
+            self.runner.run("ubus call network reload")
+            self.runner.run(f"ifup {device}")
+            with self._lock:
+                if device in self._dials:
+                    self._dials[device]["macaddr"] = mac
+                    self._dials[device]["detail"] = "MAC rotated"
         self.history.record(device, self._userid_for(device), "rotated",
                             self.clock(), mac)
         self.log(f"{device} MAC rotated -> slot{slot}#rot{rotation}")
@@ -933,12 +886,6 @@ class Daemon:
     # --- account CRUD (writes /etc/config/multidial) -------------------
     def add_or_update_account(self, name: str, userid: str, password,
                               dials, enabled=True) -> dict:
-        """Create or update a campus account section, then re-reconcile.
-
-        An empty/omitted password leaves the stored one untouched (so the UI can
-        edit dials/enabled without re-sending the secret). The password is never
-        logged — only userid/dials/enabled are.
-        """
         if not _NAME_RE.match(name or "") or name == "globals":
             raise ValueError(f"invalid account name: {name!r}")
         userid = (userid or "").strip()
@@ -960,48 +907,43 @@ class Daemon:
         if password:
             cmds.append(f"uci set multidial.{name}.password={_sq(password)}")
         cmds.append("uci commit multidial")
-        for c in cmds:
-            self.runner.run(c)
+        with self._uci_lock:
+            for c in cmds:
+                self.runner.run(c)
         self.log(f"account saved: {name} userid={userid} dials={dials} enabled={en}")
-        self.request_apply()   # reconcile (incl. scale-down) on the daemon thread
+        self.request_apply()
         return self.snapshot()
 
     def delete_account(self, name: str) -> dict:
         if not _NAME_RE.match(name or "") or name == "globals":
             raise ValueError(f"invalid account name: {name!r}")
-        # Tear down every dial this account owns FIRST. The reconcile is additive
-        # and never prunes, and _registered_specs skips a deleted account's dials
-        # — so without an explicit decommission here, deleting an account leaks
-        # the dial wholesale: the macvlan netdev stays up holding a DHCP lease,
-        # and its network/mwan3/sqm/cake-autorate sections + ip rules + the live
-        # cake-autorate loop all linger with nothing left to clean them.
-        removed = self._teardown_many(sorted(
-            (d for d, c in self.control.registered().items() if c.account == name),
-            key=self._slot_of,
-        ))
-        if removed:
-            self._apply_dial_teardown()  # ONE restart for the whole account
-        self.runner.run(f"uci -q delete multidial.{name}")
-        self.runner.run("uci commit multidial")
+        with self._uci_lock:
+            removed = self._teardown_many(sorted(
+                (d for d, c in self.control.registered().items() if c.account == name),
+                key=self._slot_of,
+            ))
+            if removed:
+                self._apply_dial_teardown()
+            self.runner.run(f"uci -q delete multidial.{name}")
+            self.runner.run("uci commit multidial")
         self.log(f"account deleted: {name}")
         self.request_apply()
         return self.snapshot()
 
     # --- master switch --------------------------------------------------
     def set_power(self, enabled) -> dict:
-        """One-click master switch: toggle our keepalive AND mwan3.
-
-        Off => keepalive stops and mwan3 is stopped, so LAN falls back to the
-        native single-WAN default route. On => both come back.
-        """
         on = _truthy(enabled)
-        self.runner.run(f"uci set multidial.globals.enabled={_sq('1' if on else '0')}")
-        self.runner.run("uci commit multidial")
-        if on:
-            self.runner.run("/etc/init.d/mwan3 enable")
-            self.runner.run("/etc/init.d/mwan3 start")
-        else:
-            self.runner.run("/etc/init.d/mwan3 stop")
+        with self._uci_lock:
+            self.runner.run(f"uci set multidial.globals.enabled={_sq('1' if on else '0')}")
+            self.runner.run("uci commit multidial")
+            if on:
+                self.runner.run("/etc/init.d/mwan3 enable")
+                self.runner.run("/etc/init.d/mwan3 start")
+                with self._lock:
+                    self._marks_dirty = True
+            else:
+                self.runner.run("/etc/init.d/mwan3 stop")
+                self.runner.run("/etc/init.d/cake-autorate stop 2>/dev/null || true")
         self.log(f"power set: {'on' if on else 'off'}")
         self.request_apply()
         return self.snapshot()
@@ -1062,21 +1004,27 @@ class Daemon:
 
         Persists to `multidial.globals`; the reconcile that follows rewrites the
         mwan3 rules and restarts mwan3 once if they changed. `sticky_domains` is
-        only stored for now."""
+        only stored for now.
+
+        Note: OpenWrt `uci set opt=''` deletes the option (which would restore
+        defaults on reload), so empty CIDR lists are stored as `'none'`.
+        """
         upd = sticky.validate_update(data, self._domains_supported())
         glb = self._globals()
-        for key, val in upd.items():
-            if key == "sticky_domains":
-                self.runner.run("uci -q delete multidial.globals.sticky_domains")
-                for dom in val:
-                    self.runner.run(
-                        f"uci add_list multidial.globals.sticky_domains={_sq(dom)}")
-            elif key == "sticky_timeout":
-                self.runner.run(f"uci set multidial.globals.{key}={_sq(val)}")
-            else:
-                self.runner.run(f"uci set multidial.globals.{key}={_sq(' '.join(val))}")
-            setattr(glb, key, val)
-        self.runner.run("uci commit multidial")
+        with self._uci_lock:
+            for key, val in upd.items():
+                if key == "sticky_domains":
+                    self.runner.run("uci -q delete multidial.globals.sticky_domains")
+                    for dom in val:
+                        self.runner.run(
+                            f"uci add_list multidial.globals.sticky_domains={_sq(dom)}")
+                elif key == "sticky_timeout":
+                    self.runner.run(f"uci set multidial.globals.{key}={_sq(val)}")
+                else:
+                    encoded = " ".join(val) if val else EMPTY_LIST_SENTINEL
+                    self.runner.run(f"uci set multidial.globals.{key}={_sq(encoded)}")
+                setattr(glb, key, val)
+            self.runner.run("uci commit multidial")
         self.log("sticky settings saved: " + ", ".join(upd))
         self.request_reconcile()
         return self.sticky_status()

@@ -356,3 +356,13 @@ class TestStickyDomains:
         cfg.globals.sticky_domains = ["a.example.com", "b.example.org"]
         back = MultidialConfig.from_uci_show(cfg.to_uci_show())
         assert back.globals.sticky_domains == ["a.example.com", "b.example.org"]
+
+    def test_none_sentinel_clears_cidr_lists_without_resurrecting_defaults(self):
+        text = (
+            UCI_SHOW
+            + "multidial.globals.sticky_ranges='none'\n"
+            + "multidial.globals.intranet_ranges='none'\n"
+        )
+        g = MultidialConfig.from_uci_show(text).globals
+        assert g.sticky_ranges == []
+        assert g.intranet_ranges == []

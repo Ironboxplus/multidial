@@ -16,13 +16,27 @@ const TIMEOUTS: [number, string][] = [
   [3600, '60 分'],
 ]
 
-const INTRA_RULES = ['md_intra0', 'md_intra1']
 const SVC_RULES = ['md_svc']
+
+function intraRulesOf(sticky: Sticky): string[] {
+  const seen = new Set<string>()
+  for (const r of Object.keys(sticky.health)) {
+    if (r.startsWith('md_intra')) seen.add(r)
+  }
+  for (const p of sticky.pins) {
+    if (p.rule.startsWith('md_intra')) seen.add(p.rule)
+  }
+  if (!seen.size) {
+    sticky.intranet.ranges.forEach((_, i) => seen.add(`md_intra${i}`))
+  }
+  return [...seen].sort((a, b) => Number(a.slice(8)) - Number(b.slice(8)))
+}
 
 // ─── routing: rules in match order, each pointing at where traffic goes ─────
 
 export function Routing({ dials, sticky, save }: { dials: Dial[]; sticky: Sticky | null; save: SaveSticky }) {
   const live = dials.filter((d) => d.online && !d.stopped)
+  const intraRules = useMemo(() => (sticky ? intraRulesOf(sticky) : []), [sticky])
   const timeout = (
     <Seg
       value={sticky?.timeout ?? 0}
@@ -43,7 +57,7 @@ export function Routing({ dials, sticky, save }: { dials: Dial[]; sticky: Sticky
               title="校园内网"
               items={sticky.intranet.ranges}
               onChange={(next, text) => save({ intranet_ranges: next }, text, { intranet_ranges: sticky.intranet.ranges })}
-              dest={<StickyDest sticky={sticky} rules={INTRA_RULES} timeout={timeout} />}
+              dest={<StickyDest sticky={sticky} rules={intraRules} timeout={timeout} />}
               off={!sticky.intranet.enabled}
             />
             <Lane

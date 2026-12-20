@@ -110,6 +110,47 @@ def parse_iface_order(uci_text: str) -> List[str]:
     return [n for n, t, _ in _uci_sections(uci_text) if t == "interface"]
 
 
+def parse_mmx_mask(uci_text: str) -> int:
+    """Read `mwan3.globals.mmx_mask` from `uci show mwan3`, defaulting to 0x3F00."""
+    for name, typ, opt in _uci_sections(uci_text):
+        if typ == "globals" or name == "globals":
+            raw = opt.get("mmx_mask", "").strip()
+            if raw:
+                try:
+                    val = int(raw, 0)
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+            break
+    return MMX_MASK
+
+
+def _id_to_mask(ident: int, mask: int = MMX_MASK) -> int:
+    """Exact inverse of `_mask_to_id` (mirrors `/lib/mwan3/common.sh:mwan3_id2mask`)."""
+    mark = 0
+    bit_val = 0
+    for bit in range(32):
+        if (mask >> bit) & 1:
+            if (ident >> bit_val) & 1:
+                mark |= 1 << bit
+            bit_val += 1
+    return mark
+
+
+def parse_iface_marks(uci_text: str) -> Dict[str, int]:
+    """Map each mwan3 interface name to its real fwmark (1-based section order).
+
+    Handles slot gaps (e.g. dial0,1,2,3,6 -> 0x100..0x500) and leading
+    non-multidial interfaces (e.g. wan/wan6 ahead of dial0).
+    """
+    mask = parse_mmx_mask(uci_text)
+    return {
+        name: _id_to_mask(idx, mask)
+        for idx, name in enumerate(parse_iface_order(uci_text), start=1)
+    }
+
+
 def parse_sticky_rules(uci_text: str) -> List[Tuple[str, str]]:
     """(rule, policy) for every mwan3 rule with sticky=1, in rule order."""
     out = []

@@ -10,8 +10,8 @@
 # nothing. Rebuild the user rules after every membership change, and drop the
 # ipset entries of a dead interface so nobody stays pinned to it.
 #
-# Runs after 15-mwan3 (so the policy chains already reflect the event) and
-# before 16-mwan3-user.
+# Runs after 15-mwan3 and 16-mwan3-user (so the policy chains already reflect
+# the event).
 
 SCRIPTNAME="multidial-sticky"
 
@@ -29,15 +29,16 @@ initscript=/etc/init.d/mwan3
 
 /etc/init.d/mwan3 running || exit 0
 
+# Take the same lock as 15-mwan3 BEFORE reading mwan3 runtime/UCI state so we
+# never read a half-rebuilt policy or interleave with 15-mwan3.
+procd_lock
+
 mwan3_init
 $IPT4 -S mwan3_hook >/dev/null 2>&1 || exit 0
 
 config_load mwan3
 config_get_bool enabled "$INTERFACE" enabled 0
 [ "$enabled" -eq 1 ] || exit 0
-
-# same lock as 15-mwan3, so we never interleave with its policy rebuild
-procd_lock
 
 has_sticky=0
 check_sticky()

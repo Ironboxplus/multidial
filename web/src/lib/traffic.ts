@@ -23,8 +23,16 @@ export function useTraffic(): Series {
         const next: Series = {}
         for (const [dev, c] of Object.entries(cur.dials)) {
           const b = p.dials[dev]
-          // counter reset (dial re-created): skip the point rather than plot a spike
-          if (!b || c.down_bytes < b.down_bytes || c.up_bytes < b.up_bytes) {
+          // counter reset (dial re-created) or partial sysfs read: skip rather than plot a spike/NaN
+          if (
+            !b ||
+            typeof c.down_bytes !== 'number' ||
+            typeof c.up_bytes !== 'number' ||
+            typeof b.down_bytes !== 'number' ||
+            typeof b.up_bytes !== 'number' ||
+            c.down_bytes < b.down_bytes ||
+            c.up_bytes < b.up_bytes
+          ) {
             next[dev] = old[dev] ?? []
             continue
           }
