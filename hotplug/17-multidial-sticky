@@ -85,6 +85,7 @@ if [ "$balance_mode" = "round_robin" ]; then
 					r = line[i]
 					if (rem > 1) {
 						if (r ~ / -m statistic --mode random / ||
+						    (r ~ / --packet / && !(r ~ / --packet 0( |$)/)) ||
 						    !(r ~ (" -m statistic --mode nth --every " rem "( --packet 0)?( |$)"))) {
 							already_rr = 0
 						}

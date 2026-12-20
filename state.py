@@ -87,16 +87,19 @@ class ControlStore:
         if not self.path:
             return
         data = {dev: asdict(c) for dev, c in self._controls.items()}
+        tmp = f"{self.path}.{threading.get_ident()}.tmp"
         try:
             d = os.path.dirname(self.path)
             if d:
                 os.makedirs(d, exist_ok=True)
-            tmp = f"{self.path}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, self.path)
         except OSError:
-            pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def save(self) -> None:
         with self._lock:

@@ -1538,6 +1538,7 @@ class TestAuditRegressionFixes:
         r.responses["uci commit multidial"] = (1, "disk full")
         with pytest.raises(RuntimeError, match="uci commit multidial failed"):
             d.set_sticky({"sticky_timeout": 1800, "balance_mode": "round_robin"})
+        assert "uci revert multidial" in r.commands
         assert d._globals().sticky_timeout == 600
         assert d._globals().balance_mode == "random"
 
@@ -1614,3 +1615,80 @@ class TestBalanceModeApi:
         )
         assert status == 400
         assert _writes(r) == []
+
+    def test_transient_random_apply_failure_retries_on_next_tick(self):
+        d, r = _sticky_daemon()
+        rr_mangle = sticky.rewrite_policy_balance_script(
+            _sfx("mangle_broken.txt"), mode="round_robin"
+        ).replace(" --packet 0", "")
+        r.responses[sticky.MANGLE_CMD] = (0, rr_mangle)
+        d._globals().balance_mode = "round_robin"
+
+        orig_run = r.run
+        fail_restore = {"flag": True}
+
+        def flaky_run(cmd):
+            if cmd.startswith("iptables-restore") and fail_restore["flag"]:
+                r.commands.append(cmd)
+                return (1, "Another app is currently holding the xtables lock")
+            return orig_run(cmd)
+
+        r.run = flaky_run
+        r.commands.clear()
+        status, _, _ = route(d, "POST", "/api/sticky", json.dumps({"balance_mode": "random"}))
+        assert status == 200
+        assert d._balance_dirty is True
+
+        fail_restore["flag"] = False
+        r.commands.clear()
+        r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
+        d.tick()
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode random --probability" in restore_cmds[0]
+        assert d._balance_dirty is False
+
+        r.responses[sticky.MANGLE_CMD] = (0, _sfx("mangle_broken.txt"))
+        r.commands.clear()
+        d.tick()
+        assert sticky.MANGLE_CMD not in r.commands
+
+    def test_sync_balance_mode_holds_mwan3_flock_around_read_and_write(self, tmp_path):
+        import contextlib
+        from multidial.daemon import _mwan3_flock
+
+        d, r = _sticky_daemon()
+        events = []
+
+        @contextlib.contextmanager
+        def tracking_lock():
+            events.append("lock_enter")
+            with _mwan3_flock(str(tmp_path / "procd_mwan3.lock")):
+                yield
+            events.append("lock_exit")
+
+        orig_run = r.run
+
+        def logging_run(cmd):
+            if cmd == sticky.MANGLE_CMD:
+                events.append("read")
+            elif cmd.startswith("iptables-restore"):
+                events.append("write")
+            return orig_run(cmd)
+
+        d._mwan3_lock = tracking_lock
+        r.run = logging_run
+        assert d._sync_balance_mode("round_robin", force=True) is True
+        assert events == ["lock_enter", "read", "write", "lock_exit"]
+
+    def test_first_tick_heals_stale_round_robin_when_config_is_random(self):
+        r = FakeRunner()
+        rr_mangle = sticky.rewrite_policy_balance_script(
+            _sfx("mangle_broken.txt"), mode="round_robin"
+        ).replace(" --packet 0", "")
+        r.responses[sticky.MANGLE_CMD] = (0, rr_mangle)
+        d = _daemon(runner=r)
+        d.tick()
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode random --probability" in restore_cmds[0]

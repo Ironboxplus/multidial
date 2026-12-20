@@ -35,7 +35,9 @@ export interface Dial {
 export interface RoutingPolicy {
   intranet_sticky: boolean
   intranet_ranges: string[]
+  sticky_ranges?: string[]
   sticky_timeout: number
+  balance_mode?: BalanceMode
   dns_rebind_domains: string[]
 }
 

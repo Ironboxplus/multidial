@@ -377,6 +377,15 @@ class TestBalanceMode:
         )
         assert res3.returncode == 2 and res3.stdout == ""
 
+        res_bad_pkt = subprocess.run(
+            [awk_bin, awk_prog],
+            input=rr_lines.replace("--packet 0", "--packet 1", 1),
+            text=True,
+            capture_output=True,
+        )
+        assert res_bad_pkt.returncode == 0, res_bad_pkt.stderr
+        assert sticky.parse_balance_mode(res_bad_pkt.stdout) == "round_robin"
+
         single = chain_rules.splitlines()[-1] + "\n"
         res4 = subprocess.run([awk_bin, awk_prog], input=single, text=True, capture_output=True)
         assert res4.returncode == 2 and res4.stdout == ""

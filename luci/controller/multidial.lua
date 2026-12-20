@@ -53,7 +53,13 @@ local HTTP_STATUS_TEXT = {
 }
 
 local function json_escape(s)
-	return tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r")
+	return tostring(s)
+		:gsub("\\", "\\\\")
+		:gsub('"', '\\"')
+		:gsub("\n", "\\n")
+		:gsub("\r", "\\r")
+		:gsub("\t", "\\t")
+		:gsub("[%z\1-\31]", function(c) return string.format("\\u%04x", c:byte()) end)
 end
 
 local function err_json(msg, status)
@@ -81,7 +87,7 @@ local _req_seq = 0
 -- `path` is built only from fixed literals + SEG-validated segments + integer
 -- limits, so the single-quoted url has no injectable content.
 local function valid_seg(s)
-	return type(s) == "string" and s:match(SEG) ~= nil and s:find("..", 1, true) == nil
+	return type(s) == "string" and s ~= "." and s:match(SEG) ~= nil and s:find("..", 1, true) == nil
 end
 
 local function proxy(method, path, body, timeout)

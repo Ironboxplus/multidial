@@ -9,10 +9,17 @@ the whole loop is unit-tested off-router.
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import threading
 import time
 from typing import Callable, Dict, List, Optional
+
+try:
+    import fcntl
+except ImportError:  # Windows test hosts
+    fcntl = None  # type: ignore[assignment]
 
 from . import dns, sqm, sticky
 from .config import ConfigError, EMPTY_LIST_SENTINEL, MultidialConfig, Globals, rotated_macaddr
@@ -49,6 +56,34 @@ def _truthy(v) -> bool:
     if isinstance(v, bool):
         return v
     return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+MWAN3_LOCK_PATH = "/var/lock/procd_mwan3.lock"
+
+
+@contextlib.contextmanager
+def _mwan3_flock(lock_path: str = MWAN3_LOCK_PATH):
+    """Acquire the same flock (`procd_lock` on `/var/lock/procd_mwan3.lock`)
+    as `/etc/init.d/mwan3`, `15-mwan3`, and `17-multidial-sticky` so reading
+    `iptables -S` and applying `iptables-restore` cannot interleave with an
+    in-progress mwan3 policy rebuild. Best-effort no-op on non-Linux or
+    unprivileged test hosts."""
+    if fcntl is None or not lock_path:
+        yield
+        return
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 class Daemon:
@@ -100,6 +135,8 @@ class Daemon:
         # interface order, handling slot gaps like dial0..3,dial6 -> 0x100..0x500).
         self._iface_marks: Dict[str, int] = {}
         self._marks_dirty = True
+        self._balance_dirty = False
+        self._mwan3_lock = _mwan3_flock
 
     def log(self, *parts) -> None:
         """Fan log lines out to the injected logger AND the rotating buffer."""
@@ -250,22 +287,38 @@ class Daemon:
 
     def _sync_balance_mode(self, mode: str, force: bool = False) -> bool:
         """Apply `balance_mode` hot onto `mwan3_policy_md_balanced` via atomic
-        `iptables-restore -T mangle -w -n`. No-op when already matching or <2 members."""
-        if not force and mode != "round_robin":
+        `iptables-restore -T mangle -w -n` while holding mwan3's `procd_lock`.
+        No-op when already matching or <2 active members; marks `_balance_dirty`
+        on transient read/apply failure so subsequent ticks retry."""
+        with self._lock:
+            dirty = self._balance_dirty
+        if not force and not dirty and mode != "round_robin":
             return False
         with self._uci_lock:
-            _, mangle = self.runner.run(sticky.MANGLE_CMD)
-            payload = sticky.rewrite_policy_balance_script(
-                mangle, policy=sticky.POLICY_NAME, mode=mode
-            )
-            if not payload:
+            with self._mwan3_lock():
+                rc_read, mangle = self.runner.run(sticky.MANGLE_CMD)
+                if rc_read != 0:
+                    with self._lock:
+                        self._balance_dirty = True
+                    self.log(f"balance mode read failed ({mode}): rc={rc_read}")
+                    return False
+                payload = sticky.rewrite_policy_balance_script(
+                    mangle, policy=sticky.POLICY_NAME, mode=mode
+                )
+                if not payload:
+                    with self._lock:
+                        self._balance_dirty = False
+                    return False
+                rc, out = self.runner.run(sticky.apply_balance_cmd(payload))
+                if rc == 0:
+                    with self._lock:
+                        self._balance_dirty = False
+                    self.log(f"balance mode applied live: {mode}")
+                    return True
+                with self._lock:
+                    self._balance_dirty = True
+                self.log(f"balance mode apply failed ({mode}): rc={rc} {(out or '').strip()}")
                 return False
-            rc, out = self.runner.run(sticky.apply_balance_cmd(payload))
-            if rc == 0:
-                self.log(f"balance mode applied live: {mode}")
-                return True
-            self.log(f"balance mode apply failed ({mode}): rc={rc} {(out or '').strip()}")
-            return False
 
     def reconcile_if_changed(self, cfg: MultidialConfig, raw_text: str) -> bool:
         with self._uci_lock:
@@ -637,22 +690,30 @@ class Daemon:
 
     # --- loop -----------------------------------------------------------
     def tick(self) -> bool:
-        prev_balance = self._cfg.globals.balance_mode if self._cfg else None
-        cfg, raw = self.load_config()
-        if cfg.globals.enabled and any(a.enabled and a.dials for a in cfg.accounts):
-            if not cfg.globals.track_ips or not cfg.globals.probe_url.strip():
-                raise ConfigError("configure track_ips and probe_url before enabling active uplinks")
-        self._cfg = cfg
-        reconciled = self.reconcile_if_changed(cfg, raw)
-        disabled_accounts = {a.name for a in cfg.accounts if not a.enabled}
-        self._provision_sqm(self._registered_specs(cfg), cfg.globals,
-                            disabled_accounts=disabled_accounts)
-        if cfg.globals.enabled:
-            force_bal = (
-                prev_balance is not None and prev_balance != cfg.globals.balance_mode
-            )
-            if cfg.globals.balance_mode == "round_robin" or force_bal:
-                self._sync_balance_mode(cfg.globals.balance_mode, force=force_bal)
+        with self._uci_lock:
+            prev_balance = self._cfg.globals.balance_mode if self._cfg else None
+            cfg, raw = self.load_config()
+            if cfg.globals.enabled and any(a.enabled and a.dials for a in cfg.accounts):
+                if not cfg.globals.track_ips or not cfg.globals.probe_url.strip():
+                    raise ConfigError("configure track_ips and probe_url before enabling active uplinks")
+            self._cfg = cfg
+            reconciled = self.reconcile_if_changed(cfg, raw)
+            disabled_accounts = {a.name for a in cfg.accounts if not a.enabled}
+            self._provision_sqm(self._registered_specs(cfg), cfg.globals,
+                                disabled_accounts=disabled_accounts)
+            if cfg.globals.enabled:
+                with self._lock:
+                    dirty = self._balance_dirty
+                force_bal = (
+                    dirty
+                    or prev_balance is None
+                    or prev_balance != cfg.globals.balance_mode
+                )
+                already_synced_rr = (
+                    reconciled and cfg.globals.balance_mode == "round_robin" and not dirty
+                )
+                if not already_synced_rr and (cfg.globals.balance_mode == "round_robin" or force_bal):
+                    self._sync_balance_mode(cfg.globals.balance_mode, force=force_bal)
         self.keepalive(cfg)
         self._last_tick = self.clock()
         return reconciled
@@ -1043,12 +1104,13 @@ class Daemon:
         """Sticky config + who is pinned where + whether mwan3 can actually
         restore pins for every online dial (see sticky.rule_health)."""
         with self._uci_lock:
+            glb = self._globals()
             _, mwan3_text = self.runner.run("uci show mwan3")
         _, mangle = self.runner.run(sticky.MANGLE_CMD)
         ipsets = {rule: self.runner.run(sticky.ipset_cmd(rule))[1]
                   for rule, _policy in sticky.parse_sticky_rules(mwan3_text)}
         _, dnsmasq = self.runner.run(sticky.DNSMASQ_CMD)
-        return sticky.build_status(self._globals(), mwan3_text, mangle, ipsets, dnsmasq)
+        return sticky.build_status(glb, mwan3_text, mangle, ipsets, dnsmasq)
 
     def set_sticky(self, data: dict) -> dict:
         """Partial update of the sticky settings (ValueError => HTTP 400).
@@ -1061,9 +1123,9 @@ class Daemon:
         defaults on reload), so empty CIDR lists are stored as `'none'`.
         """
         upd = sticky.validate_update(data, self._domains_supported())
-        glb = self._globals()
         needs_reconcile = any(k != "balance_mode" for k in upd)
         with self._uci_lock:
+            glb = self._globals()
             for key, val in upd.items():
                 if key == "sticky_domains":
                     self.runner.run("uci -q delete multidial.globals.sticky_domains")
@@ -1077,6 +1139,7 @@ class Daemon:
                     self.runner.run(f"uci set multidial.globals.{key}={_sq(encoded)}")
             rc, out = self.runner.run("uci commit multidial")
             if rc != 0:
+                self.runner.run("uci revert multidial")
                 raise RuntimeError(f"uci commit multidial failed: {(out or '').strip()}")
             for key, val in upd.items():
                 setattr(glb, key, val)
