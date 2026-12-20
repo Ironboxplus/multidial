@@ -113,7 +113,8 @@ class Daemon:
 
     # --- inputs ---------------------------------------------------------
     def load_config(self):
-        rc, out = self.runner.run("uci show multidial")
+        with self._uci_lock:
+            rc, out = self.runner.run("uci show multidial")
         text = out if rc == 0 else ""
         return MultidialConfig.from_uci_show(text), text
 
@@ -222,20 +223,54 @@ class Daemon:
 
     def _refresh_iface_marks(self) -> Dict[str, int]:
         """Resolve real mwan3 interface fwmarks from live `uci show mwan3`."""
-        _, mwan3_text = self.runner.run("uci show mwan3")
-        marks = sticky.parse_iface_marks(mwan3_text)
-        with self._lock:
-            self._iface_marks = marks
-            self._marks_dirty = False
-        return marks
+        with self._uci_lock:
+            rc, mwan3_text = self.runner.run("uci show mwan3")
+            if rc != 0:
+                with self._lock:
+                    return dict(self._iface_marks)
+            marks = sticky.parse_iface_marks(mwan3_text)
+            with self._lock:
+                self._iface_marks = marks
+                self._marks_dirty = False
+            return marks
 
     def _fwmark_for(self, device: str) -> Optional[int]:
         with self._lock:
             return self._iface_marks.get(device)
 
+    @staticmethod
+    def _reconcile_key(raw_text: str) -> str:
+        """Fingerprint of `uci show multidial` excluding hot-applied `balance_mode`
+        so toggling balance mode never triggers a redundant reconcile/dnsmasq restart,
+        while concurrent edits to any other option still reconcile normally."""
+        return "\n".join(
+            ln for ln in (raw_text or "").splitlines()
+            if not ln.startswith("multidial.globals.balance_mode=")
+        )
+
+    def _sync_balance_mode(self, mode: str, force: bool = False) -> bool:
+        """Apply `balance_mode` hot onto `mwan3_policy_md_balanced` via atomic
+        `iptables-restore -T mangle -w -n`. No-op when already matching or <2 members."""
+        if not force and mode != "round_robin":
+            return False
+        with self._uci_lock:
+            _, mangle = self.runner.run(sticky.MANGLE_CMD)
+            payload = sticky.rewrite_policy_balance_script(
+                mangle, policy=sticky.POLICY_NAME, mode=mode
+            )
+            if not payload:
+                return False
+            rc, out = self.runner.run(sticky.apply_balance_cmd(payload))
+            if rc == 0:
+                self.log(f"balance mode applied live: {mode}")
+                return True
+            self.log(f"balance mode apply failed ({mode}): rc={rc} {(out or '').strip()}")
+            return False
+
     def reconcile_if_changed(self, cfg: MultidialConfig, raw_text: str) -> bool:
         with self._uci_lock:
-            if raw_text == self._last_config_text:
+            key = self._reconcile_key(raw_text)
+            if key == self._last_config_text:
                 return False
             existing = self.existing_sections()
             _, mwan3_text = self.runner.run("uci show mwan3")
@@ -274,7 +309,9 @@ class Daemon:
                 self.runner.run(cmd)
             with self._lock:
                 self._marks_dirty = True
-            self._last_config_text = raw_text
+            if cfg.globals.enabled and cfg.globals.balance_mode == "round_robin":
+                self._sync_balance_mode("round_robin")
+            self._last_config_text = key
             self._reconcile_count += 1
             self.log(f"reconciled: {len(specs)} dial(s), added={len(added)}")
             return True
@@ -591,6 +628,8 @@ class Daemon:
                 st["last_reauth_ts"] = self.clock()
                 self.log(f"{dev} ({spec.account_userid}) reauth ok "
                          f"[{result.outcome.value}] #{st['reauth']}")
+            if self.control.is_stopped(dev):
+                continue
             self._note_transition(spec, result.online, result.detail)
             self._set_dial(spec, online=result.online, authed=result.authed,
                            outcome=result.outcome.value if result.outcome else None,
@@ -598,6 +637,7 @@ class Daemon:
 
     # --- loop -----------------------------------------------------------
     def tick(self) -> bool:
+        prev_balance = self._cfg.globals.balance_mode if self._cfg else None
         cfg, raw = self.load_config()
         if cfg.globals.enabled and any(a.enabled and a.dials for a in cfg.accounts):
             if not cfg.globals.track_ips or not cfg.globals.probe_url.strip():
@@ -607,6 +647,12 @@ class Daemon:
         disabled_accounts = {a.name for a in cfg.accounts if not a.enabled}
         self._provision_sqm(self._registered_specs(cfg), cfg.globals,
                             disabled_accounts=disabled_accounts)
+        if cfg.globals.enabled:
+            force_bal = (
+                prev_balance is not None and prev_balance != cfg.globals.balance_mode
+            )
+            if cfg.globals.balance_mode == "round_robin" or force_bal:
+                self._sync_balance_mode(cfg.globals.balance_mode, force=force_bal)
         self.keepalive(cfg)
         self._last_tick = self.clock()
         return reconciled
@@ -691,6 +737,7 @@ class Daemon:
                 "intranet_ranges": list(g.intranet_ranges) if g else [],
                 "sticky_ranges": list(g.sticky_ranges) if g else [],
                 "sticky_timeout": g.sticky_timeout if g else 0,
+                "balance_mode": g.balance_mode if g else "random",
                 "dns_rebind_domains": list(g.dns_rebind_domains) if g else [],
             },
             "reconcile_count": self._reconcile_count,
@@ -849,6 +896,8 @@ class Daemon:
         with self._lock:
             self._enforced_stopped.clear()
             self._marks_dirty = True
+        if self._cfg and self._cfg.globals.enabled and self._cfg.globals.balance_mode == "round_robin":
+            self._sync_balance_mode("round_robin")
 
     def decommission_dial(self, device: str) -> dict:
         with self._uci_lock:
@@ -940,6 +989,7 @@ class Daemon:
                 self.runner.run("/etc/init.d/mwan3 enable")
                 self.runner.run("/etc/init.d/mwan3 start")
                 with self._lock:
+                    self._enforced_stopped.clear()
                     self._marks_dirty = True
             else:
                 self.runner.run("/etc/init.d/mwan3 stop")
@@ -992,7 +1042,8 @@ class Daemon:
     def sticky_status(self) -> dict:
         """Sticky config + who is pinned where + whether mwan3 can actually
         restore pins for every online dial (see sticky.rule_health)."""
-        _, mwan3_text = self.runner.run("uci show mwan3")
+        with self._uci_lock:
+            _, mwan3_text = self.runner.run("uci show mwan3")
         _, mangle = self.runner.run(sticky.MANGLE_CMD)
         ipsets = {rule: self.runner.run(sticky.ipset_cmd(rule))[1]
                   for rule, _policy in sticky.parse_sticky_rules(mwan3_text)}
@@ -1011,6 +1062,7 @@ class Daemon:
         """
         upd = sticky.validate_update(data, self._domains_supported())
         glb = self._globals()
+        needs_reconcile = any(k != "balance_mode" for k in upd)
         with self._uci_lock:
             for key, val in upd.items():
                 if key == "sticky_domains":
@@ -1018,15 +1070,21 @@ class Daemon:
                     for dom in val:
                         self.runner.run(
                             f"uci add_list multidial.globals.sticky_domains={_sq(dom)}")
-                elif key == "sticky_timeout":
+                elif key in ("sticky_timeout", "balance_mode"):
                     self.runner.run(f"uci set multidial.globals.{key}={_sq(val)}")
                 else:
                     encoded = " ".join(val) if val else EMPTY_LIST_SENTINEL
                     self.runner.run(f"uci set multidial.globals.{key}={_sq(encoded)}")
+            rc, out = self.runner.run("uci commit multidial")
+            if rc != 0:
+                raise RuntimeError(f"uci commit multidial failed: {(out or '').strip()}")
+            for key, val in upd.items():
                 setattr(glb, key, val)
-            self.runner.run("uci commit multidial")
+            if "balance_mode" in upd and glb.enabled:
+                self._sync_balance_mode(upd["balance_mode"], force=True)
         self.log("sticky settings saved: " + ", ".join(upd))
-        self.request_reconcile()
+        if needs_reconcile:
+            self.request_reconcile()
         return self.sticky_status()
 
     # --- read-only accessors (used by API) -----------------------------

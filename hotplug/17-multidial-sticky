@@ -32,6 +32,7 @@ initscript=/etc/init.d/mwan3
 # Take the same lock as 15-mwan3 BEFORE reading mwan3 runtime/UCI state so we
 # never read a half-rebuilt policy or interleave with 15-mwan3.
 procd_lock
+/etc/init.d/mwan3 running || exit 0
 
 mwan3_init
 $IPT4 -S mwan3_hook >/dev/null 2>&1 || exit 0
@@ -48,15 +49,81 @@ check_sticky()
 	[ "$sticky" -eq 1 ] && has_sticky=1
 }
 config_foreach check_sticky rule
-[ "$has_sticky" -eq 1 ] || exit 0
 
-case "$ACTION" in
-	disconnected|ifdown)
-		mwan3_delete_iface_ipset_entries "$INTERFACE"
-		;;
-esac
+if [ "$has_sticky" -eq 1 ]; then
+	case "$ACTION" in
+		disconnected|ifdown)
+			mwan3_delete_iface_ipset_entries "$INTERFACE"
+			;;
+	esac
 
-LOG notice "rebuilding sticky rules after $ACTION on $INTERFACE"
-mwan3_set_user_rules
+	LOG notice "rebuilding sticky rules after $ACTION on $INTERFACE"
+	mwan3_set_user_rules
+fi
+
+# When balance_mode=round_robin, atomically rewrite mwan3_policy_md_balanced
+# from xt_statistic --mode random to --mode nth (strict per-connection round
+# robin) while keeping member comments and marks intact.
+# Note: libxt_statistic.c omits `--packet 0` when printing `iptables -S`, so
+# `--packet <N>` is optional in the match/strip regex.
+balance_mode=$(uci -q get multidial.globals.balance_mode 2>/dev/null)
+if [ "$balance_mode" = "round_robin" ]; then
+	rules=$($IPT4 -S mwan3_policy_md_balanced 2>/dev/null)
+	if [ -n "$rules" ]; then
+		rebuilt=$(printf '%s\n' "$rules" | awk '
+			/^-A mwan3_policy_md_balanced .* --comment "[^"]+ [0-9]+ [0-9]+" -j MARK --set-xmark / {
+				n++; line[n] = $0; next
+			}
+			/^-A mwan3_policy_md_balanced / {
+				m++; tail[m] = $0
+			}
+			END {
+				if (n < 2) exit 2
+				already_rr = 1
+				for (i = 1; i <= n; i++) {
+					rem = n - i + 1
+					r = line[i]
+					if (rem > 1) {
+						if (r ~ / -m statistic --mode random / ||
+						    !(r ~ (" -m statistic --mode nth --every " rem "( --packet 0)?( |$)"))) {
+							already_rr = 0
+						}
+					} else {
+						if (r ~ / -m statistic /) {
+							already_rr = 0
+						}
+					}
+				}
+				if (already_rr) exit 2
+				print "*mangle"
+				print "-F mwan3_policy_md_balanced"
+				for (i = 1; i <= n; i++) {
+					rem = n - i + 1
+					r = line[i]
+					gsub(/ -m statistic --mode random --probability [0-9.]+/, "", r)
+					gsub(/ -m statistic --mode nth --every [0-9]+( --packet [0-9]+)?/, "", r)
+					if (rem > 1) {
+						if (index(r, " -m comment ") > 0) {
+							sub(/ -m comment /, " -m statistic --mode nth --every " rem " --packet 0 -m comment ", r)
+						} else {
+							sub(/ -j MARK /, " -m statistic --mode nth --every " rem " --packet 0 -j MARK ", r)
+						}
+					}
+					print r
+				}
+				for (j = 1; j <= m; j++) print tail[j]
+				print "COMMIT"
+			}
+		')
+		if [ $? -eq 0 ] && [ -n "$rebuilt" ]; then
+			err=$(printf '%s\n' "$rebuilt" | ${IPT4R:-iptables-restore -T mangle -w -n} 2>&1)
+			if [ $? -eq 0 ]; then
+				LOG notice "applied round_robin balance to mwan3_policy_md_balanced after $ACTION on $INTERFACE"
+			else
+				LOG error "failed to apply round_robin balance to mwan3_policy_md_balanced: $err"
+			fi
+		fi
+	fi
+fi
 
 exit 0

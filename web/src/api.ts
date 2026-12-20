@@ -85,8 +85,8 @@ async function asJson<T>(r: Response): Promise<T> {
   return r.json() as Promise<T>
 }
 
-// The LuCI proxy answers 200 with the daemon's body whatever its status, so a
-// daemon 400/500 only shows up as an `error` field.
+// Keep the body `error` check as defense-in-depth alongside real HTTP status
+// codes forwarded by the LuCI proxy.
 async function asJsonStrict<T>(r: Response): Promise<T> {
   const body = await asJson<T & { error?: string }>(r)
   if (body && typeof body.error === 'string') throw new Error(body.error)
@@ -221,7 +221,7 @@ export function getHistory(limit = 50): Promise<HistoryEvent[]> {
 
 export interface Traffic {
   ts: number
-  dials: Record<string, { down_bytes: number; up_bytes: number }>
+  dials: Record<string, { down_bytes?: number; up_bytes?: number }>
 }
 
 export function getTraffic(): Promise<Traffic> {
@@ -243,8 +243,11 @@ export interface StickyHealth {
   ok: boolean
 }
 
+export type BalanceMode = 'random' | 'round_robin'
+
 export interface Sticky {
   timeout: number
+  balance?: { mode: BalanceMode; active: string }
   intranet: { enabled: boolean; ranges: string[] }
   service: { ranges: string[]; domains: string[] }
   domains_supported: boolean
@@ -257,6 +260,7 @@ export interface StickyPatch {
   sticky_ranges?: string[]
   sticky_domains?: string[]
   sticky_timeout?: number
+  balance_mode?: BalanceMode
 }
 
 export function getSticky(): Promise<Sticky> {

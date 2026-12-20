@@ -154,7 +154,7 @@ def _connect_bound_socket(host: str, port: int, device: Optional[str], fwmark: i
             # dial is OFFLINE — without this the packet is blackholed and the
             # dial can never re-authenticate (see MWAN3_MARK_STRIDE note).
             s.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
-        if timeout is not None:
+        if timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
             s.settimeout(timeout)
         s.connect((host, port))
         return s

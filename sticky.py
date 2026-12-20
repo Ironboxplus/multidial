@@ -19,10 +19,11 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from . import sqm
-from .config import Globals, normalize_cidr
+from .config import BALANCE_MODES, Globals, normalize_cidr
 
 MMX_MASK = 0x3F00
 TIMEOUT_CHOICES = (300, 600, 1800, 3600)
+POLICY_NAME = "md_balanced"
 UNSUPPORTED_DOMAINS_MSG = "dnsmasq 未编译 ipset，暂不支持域名"
 
 MANGLE_CMD = "iptables -t mangle -S"
@@ -35,6 +36,8 @@ _MEMBER_RE = re.compile(
     r"^(\d+\.\d+\.\d+\.\d+),(0x[0-9a-fA-F]+)(?:\s+timeout\s+(\d+))?")
 _COMMENT_RE = re.compile(r'--comment "(\S+) \d+ \d+"')
 _XMARK_RE = re.compile(r"--set-xmark (0x[0-9a-fA-F]+)/(0x[0-9a-fA-F]+)")
+_STAT_RANDOM_RE = re.compile(r" -m statistic --mode random --probability [0-9.]+")
+_STAT_NTH_RE = re.compile(r" -m statistic --mode nth --every (\d+)(?: --packet (\d+))?")
 
 
 def _natural(dev: str):
@@ -181,7 +184,8 @@ def mark_to_device(mark: int, order: List[str], mask: int = MMX_MASK) -> Optiona
 
 
 # --- live state parsing ----------------------------------------------------
-def parse_pins(rule: str, ipset_text: str, order: List[str]) -> List[dict]:
+def parse_pins(rule: str, ipset_text: str, order: List[str],
+               mask: int = MMX_MASK) -> List[dict]:
     """Members of `ipset list mwan3_rule_ipv4_<rule>` (hash:ip,mark): client -> dial.
 
     A member whose mark maps to no interface (a dial removed since) is dropped:
@@ -191,7 +195,7 @@ def parse_pins(rule: str, ipset_text: str, order: List[str]) -> List[dict]:
         m = _MEMBER_RE.match(raw.strip())
         if not m:
             continue
-        device = mark_to_device(int(m.group(2), 16), order)
+        device = mark_to_device(int(m.group(2), 16), order, mask)
         if device is None:
             continue
         pins.append({
@@ -251,17 +255,121 @@ def domains_supported(dnsmasq_version: str) -> bool:
     return False
 
 
+def parse_balance_mode(mangle_text: str, policy: str = POLICY_NAME) -> str:
+    """Detect active balancing mode of `mwan3_policy_<policy>` from mangle dump.
+
+    Returns 'round_robin' (xt_statistic --mode nth with exact rem=N..2 cascade),
+    'random' (mwan3 default), 'single' (1 active member), 'none', or 'mixed'.
+
+    Note: `libxt_statistic.c` omits `--packet 0` when printing `iptables -S`
+    (0 is the default), so `--every N` with no `--packet` means packet=0.
+    """
+    lines = _chain_lines(mangle_text, f"mwan3_policy_{policy}")
+    members = [ln for ln in lines if _COMMENT_RE.search(ln) and _XMARK_RE.search(ln)]
+    if not members:
+        return "none"
+    if len(members) == 1:
+        return "single"
+
+    total = len(members)
+    last = members[-1]
+    if _STAT_NTH_RE.search(last) or _STAT_RANDOM_RE.search(last):
+        return "mixed"
+
+    all_rr = True
+    all_rand = True
+    for idx, ln in enumerate(members[:-1]):
+        rem = total - idx
+        m_nth = _STAT_NTH_RE.search(ln)
+        m_rand = _STAT_RANDOM_RE.search(ln)
+        if m_rand or not m_nth:
+            all_rr = False
+        else:
+            every = int(m_nth.group(1))
+            pkt = int(m_nth.group(2)) if m_nth.group(2) is not None else 0
+            if every != rem or pkt != 0:
+                all_rr = False
+        if m_nth or not m_rand:
+            all_rand = False
+    if all_rr:
+        return "round_robin"
+    if all_rand:
+        return "random"
+    return "mixed"
+
+
+def rewrite_policy_balance_script(
+    mangle_text: str,
+    policy: str = POLICY_NAME,
+    mode: str = "round_robin",
+) -> Optional[str]:
+    """Build an atomic `iptables-restore -T mangle -w -n` script to switch a
+    policy chain between 'round_robin' (`--mode nth`) and 'random' (`--mode random`).
+
+    Returns None if fewer than 2 online members exist or the chain is already
+    in `mode` (idempotent no-op). Preserves existing connections via CONNMARK.
+    """
+    if mode not in BALANCE_MODES:
+        raise ValueError(f"invalid balance_mode: {mode!r}")
+    chain = f"mwan3_policy_{policy}"
+    lines = _chain_lines(mangle_text, chain)
+    members: List[str] = []
+    tail: List[str] = []
+    for ln in lines:
+        if _COMMENT_RE.search(ln) and _XMARK_RE.search(ln):
+            members.append(ln)
+        else:
+            tail.append(ln)
+    if len(members) < 2:
+        return None
+    if parse_balance_mode(mangle_text, policy) == mode:
+        return None
+
+    out = ["*mangle", f"-F {chain}"]
+    total = len(members)
+    for idx, raw in enumerate(members):
+        rem = total - idx
+        cleaned = _STAT_RANDOM_RE.sub("", raw)
+        cleaned = _STAT_NTH_RE.sub("", cleaned)
+        if rem > 1:
+            if mode == "round_robin":
+                stat = f" -m statistic --mode nth --every {rem} --packet 0"
+            else:
+                stat = f" -m statistic --mode random --probability {1.0 / rem:.10f}"
+            if " -m comment " in cleaned:
+                cleaned = cleaned.replace(" -m comment ", f"{stat} -m comment ", 1)
+            else:
+                cleaned = cleaned.replace(" -j MARK ", f"{stat} -j MARK ", 1)
+        out.append(cleaned)
+    out.extend(tail)
+    out.append("COMMIT")
+    return "\n".join(out) + "\n"
+
+
+def apply_balance_cmd(restore_payload: str) -> str:
+    """Shell command applying an `iptables-restore` payload atomically.
+
+    Matches `/lib/mwan3/common.sh` (`IPT4R="iptables-restore -T mangle -w -n"`).
+    """
+    return f"iptables-restore -T mangle -w -n <<'__MD_EOF__'\n{restore_payload}__MD_EOF__"
+
+
 def build_status(glb: Globals, mwan3_uci: str, mangle_text: str,
                  ipset_texts: Dict[str, str], dnsmasq_version: str) -> dict:
     order = parse_iface_order(mwan3_uci)
+    mask = parse_mmx_mask(mwan3_uci)
     rules = parse_sticky_rules(mwan3_uci)
     pins: List[dict] = []
     health: Dict[str, dict] = {}
     for rule, policy in rules:
-        pins.extend(parse_pins(rule, ipset_texts.get(rule, ""), order))
+        pins.extend(parse_pins(rule, ipset_texts.get(rule, ""), order, mask))
         health[rule] = rule_health(mangle_text, rule, policy, order)
     return {
         "timeout": glb.sticky_timeout,
+        "balance": {
+            "mode": glb.balance_mode,
+            "active": parse_balance_mode(mangle_text, POLICY_NAME),
+        },
         "intranet": {"enabled": glb.intranet_sticky,
                      "ranges": list(glb.intranet_ranges)},
         "service": {"ranges": list(glb.sticky_ranges),
@@ -311,9 +419,15 @@ def _timeout(val) -> int:
     return val
 
 
+def _balance_mode(val) -> str:
+    if not isinstance(val, str) or val.strip() not in BALANCE_MODES:
+        raise ValueError("balance_mode must be one of " + ", ".join(BALANCE_MODES))
+    return val.strip()
+
+
 def validate_update(data: dict, supported: bool) -> dict:
     """Normalised partial update from a POST body; ValueError on anything bad."""
-    known = ("intranet_ranges", "sticky_ranges", "sticky_domains", "sticky_timeout")
+    known = ("intranet_ranges", "sticky_ranges", "sticky_domains", "sticky_timeout", "balance_mode")
     unknown = sorted(set(data) - set(known))
     if unknown:
         raise ValueError(f"unknown field(s): {', '.join(unknown)}")
@@ -323,6 +437,8 @@ def validate_update(data: dict, supported: bool) -> dict:
             continue
         if key == "sticky_timeout":
             out[key] = _timeout(data[key])
+        elif key == "balance_mode":
+            out[key] = _balance_mode(data[key])
         elif key == "sticky_domains":
             out[key] = _domain_list(data[key], supported)
         else:

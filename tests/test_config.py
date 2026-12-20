@@ -363,6 +363,27 @@ class TestStickyDomains:
             + "multidial.globals.sticky_ranges='none'\n"
             + "multidial.globals.intranet_ranges='none'\n"
         )
-        g = MultidialConfig.from_uci_show(text).globals
-        assert g.sticky_ranges == []
-        assert g.intranet_ranges == []
+        cfg = MultidialConfig.from_uci_show(text)
+        assert cfg.globals.sticky_ranges == []
+        assert cfg.globals.intranet_ranges == []
+        emitted = cfg.to_uci_show()
+        assert "multidial.globals.sticky_ranges='none'" in emitted
+        assert "multidial.globals.intranet_ranges='none'" in emitted
+        reparsed = MultidialConfig.from_uci_show(emitted)
+        assert reparsed.globals.sticky_ranges == []
+        assert reparsed.globals.intranet_ranges == []
+
+
+class TestBalanceMode:
+    def test_defaults_to_random_and_ignores_unknown(self):
+        assert Globals().balance_mode == "random"
+        assert MultidialConfig.from_uci_show(UCI_SHOW).globals.balance_mode == "random"
+        bad = UCI_SHOW + "multidial.globals.balance_mode='bogus'\n"
+        assert MultidialConfig.from_uci_show(bad).globals.balance_mode == "random"
+
+    def test_parses_and_round_trips_round_robin(self):
+        text = UCI_SHOW + "multidial.globals.balance_mode='round_robin'\n"
+        cfg = MultidialConfig.from_uci_show(text)
+        assert cfg.globals.balance_mode == "round_robin"
+        back = MultidialConfig.from_uci_show(cfg.to_uci_show())
+        assert back.globals.balance_mode == "round_robin"

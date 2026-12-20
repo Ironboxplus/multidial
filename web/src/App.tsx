@@ -124,6 +124,9 @@ function App() {
       s && {
         ...s,
         timeout: patch.sticky_timeout ?? s.timeout,
+        balance: patch.balance_mode
+          ? { mode: patch.balance_mode, active: patch.balance_mode }
+          : s.balance,
         intranet: { ...s.intranet, ranges: patch.intranet_ranges ?? s.intranet.ranges },
         service: {
           ranges: patch.sticky_ranges ?? s.service.ranges,

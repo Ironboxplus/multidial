@@ -31,6 +31,8 @@ DEFAULT_DNS_REBIND_DOMAINS = ()
 DEFAULT_INTRANET_RANGES = ()
 DEFAULT_STICKY_RANGES = ()
 DEFAULT_STICKY_TIMEOUT = 600
+DEFAULT_BALANCE_MODE = "random"  # "random" (mwan3 default) | "round_robin" (xt_statistic nth)
+BALANCE_MODES = ("random", "round_robin")
 DEFAULT_DHCP_HOSTNAME = "multidial-{suffix}"
 DEFAULT_PROBE_URL = ""
 DEFAULT_INTERVAL = 20
@@ -88,6 +90,7 @@ class Globals:
         default_factory=lambda: list(DEFAULT_STICKY_RANGES)
     )
     sticky_timeout: int = DEFAULT_STICKY_TIMEOUT
+    balance_mode: str = DEFAULT_BALANCE_MODE
     # Stored and reported, not enforced yet: matching domains needs a dnsmasq
     # built with ipset (see sticky.domains_supported).
     sticky_domains: List[str] = field(default_factory=list)
@@ -265,6 +268,11 @@ class MultidialConfig:
                         opts.get("sticky_timeout", DEFAULT_STICKY_TIMEOUT),
                         "sticky_timeout",
                     ),
+                    balance_mode=(
+                        opts.get("balance_mode", DEFAULT_BALANCE_MODE).strip()
+                        if opts.get("balance_mode", DEFAULT_BALANCE_MODE).strip() in BALANCE_MODES
+                        else DEFAULT_BALANCE_MODE
+                    ),
                     sticky_domains=_parse_domain_list(opts.get("sticky_domains")),
                     dhcp_hostname=opts.get("dhcp_hostname", DEFAULT_DHCP_HOSTNAME),
                     probe_url=opts.get("probe_url", DEFAULT_PROBE_URL),
@@ -362,10 +370,13 @@ class MultidialConfig:
         lines.append(f"multidial.globals.dns_strict_order='{1 if g.dns_strict_order else 0}'")
         lines.append(f"multidial.globals.intranet_sticky='{1 if g.intranet_sticky else 0}'")
         lines.append(
-            f"multidial.globals.intranet_ranges='{' '.join(g.intranet_ranges)}'"
+            f"multidial.globals.intranet_ranges='{' '.join(g.intranet_ranges) if g.intranet_ranges else EMPTY_LIST_SENTINEL}'"
         )
-        lines.append(f"multidial.globals.sticky_ranges='{' '.join(g.sticky_ranges)}'")
+        lines.append(
+            f"multidial.globals.sticky_ranges='{' '.join(g.sticky_ranges) if g.sticky_ranges else EMPTY_LIST_SENTINEL}'"
+        )
         lines.append(f"multidial.globals.sticky_timeout='{g.sticky_timeout}'")
+        lines.append(f"multidial.globals.balance_mode='{g.balance_mode}'")
         lines.append(f"multidial.globals.sticky_domains='{' '.join(g.sticky_domains)}'")
         lines.append(f"multidial.globals.dhcp_hostname='{g.dhcp_hostname}'")
         lines.append(f"multidial.globals.probe_url='{g.probe_url}'")

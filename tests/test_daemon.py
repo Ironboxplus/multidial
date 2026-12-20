@@ -1502,3 +1502,115 @@ class TestAuditRegressionFixes:
         d.set_power(False)
         assert "/etc/init.d/mwan3 stop" in r.commands
         assert "/etc/init.d/cake-autorate stop 2>/dev/null || true" in r.commands
+
+    def test_power_cycle_re_enforces_stopped_dials_after_mwan3_start(self):
+        r = FakeRunner(mwan3=MWAN3_SHOW + MWAN3_RULES_SHOW)
+        d = _daemon(runner=r)
+        d.tick()
+        d.stop_dial("dial1")
+        assert "dial1" in d._enforced_stopped
+
+        d.set_power(False)
+        d.set_power(True)
+        assert "dial1" not in d._enforced_stopped
+
+        r.commands.clear()
+        r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
+        d.tick()
+        assert "mwan3 interface dial1 down" in r.commands
+
+    def test_refresh_iface_marks_preserves_cache_on_uci_failure(self):
+        r = FakeRunner(mwan3=_sfx("uci_mwan3.txt"))
+        d = _daemon(runner=r)
+        marks = d._refresh_iface_marks()
+        assert marks["dial6"] == 0x500
+        assert d._marks_dirty is False
+
+        d._marks_dirty = True
+        r.responses["uci show mwan3"] = (1, "uci: Parse error")
+        cached = d._refresh_iface_marks()
+        assert cached["dial6"] == 0x500
+        assert d._iface_marks["dial6"] == 0x500
+        assert d._marks_dirty is True
+
+    def test_set_sticky_commit_failure_does_not_mutate_globals(self):
+        d, r = _sticky_daemon()
+        r.responses["uci commit multidial"] = (1, "disk full")
+        with pytest.raises(RuntimeError, match="uci commit multidial failed"):
+            d.set_sticky({"sticky_timeout": 1800, "balance_mode": "round_robin"})
+        assert d._globals().sticky_timeout == 600
+        assert d._globals().balance_mode == "random"
+
+
+class TestBalanceModeApi:
+    def test_hot_swap_round_robin_and_back_without_restarts(self):
+        d, r = _sticky_daemon()
+        d._apply_event.clear()
+
+        status, _, body = route(
+            d, "POST", "/api/sticky", json.dumps({"balance_mode": "round_robin"})
+        )
+        assert status == 200
+        assert _writes(r) == [
+            "uci set multidial.globals.balance_mode='round_robin'",
+            "uci commit multidial",
+        ]
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode nth --every 5 --packet 0" in restore_cmds[0]
+        assert "--mode nth --every 2 --packet 0" in restore_cmds[0]
+        assert "/etc/init.d/mwan3 restart" not in r.commands
+        assert "/etc/init.d/dnsmasq restart" not in r.commands
+        assert not d._apply_event.is_set()
+        assert d.snapshot()["policy"]["balance_mode"] == "round_robin"
+
+        rr_mangle = sticky.rewrite_policy_balance_script(
+            _sfx("mangle_broken.txt"), mode="round_robin"
+        ).replace(" --packet 0", "")
+        r.responses[sticky.MANGLE_CMD] = (0, rr_mangle)
+        r.responses["uci show multidial"] = (
+            0, MULTIDIAL_SHOW + "multidial.globals.balance_mode='round_robin'\n"
+        )
+        r.commands.clear()
+
+        assert d.tick() is False
+        assert "/etc/init.d/dnsmasq restart" not in r.commands
+        assert not any(c.startswith("iptables-restore") for c in r.commands)
+
+        r.responses["uci show multidial"] = (
+            0,
+            MULTIDIAL_SHOW
+            + "multidial.globals.balance_mode='round_robin'\n"
+            + "multidial.globals.interval='25'\n",
+        )
+        assert d.tick() is True
+
+        r.commands.clear()
+        status, _, body = route(
+            d, "POST", "/api/sticky", json.dumps({"balance_mode": "random"})
+        )
+        assert status == 200
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode random --probability" in restore_cmds[0]
+        assert "--mode nth" not in restore_cmds[0]
+        assert "/etc/init.d/mwan3 restart" not in r.commands
+
+    def test_tick_self_heals_round_robin_if_mwan3_resets_to_random(self):
+        d, r = _sticky_daemon()
+        r.responses["uci show multidial"] = (
+            0, MULTIDIAL_SHOW + "multidial.globals.balance_mode='round_robin'\n"
+        )
+        r.commands.clear()
+        d.tick()
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode nth --every 5 --packet 0" in restore_cmds[0]
+
+    def test_rejects_invalid_balance_mode(self):
+        d, r = _sticky_daemon()
+        status, _, _ = route(
+            d, "POST", "/api/sticky", json.dumps({"balance_mode": "invalid"})
+        )
+        assert status == 400
+        assert _writes(r) == []

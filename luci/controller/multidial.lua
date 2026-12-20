@@ -80,6 +80,10 @@ local _req_seq = 0
 -- @file) so it never appears in `ps` and is unreadable by non-root users.
 -- `path` is built only from fixed literals + SEG-validated segments + integer
 -- limits, so the single-quoted url has no injectable content.
+local function valid_seg(s)
+	return type(s) == "string" and s:match(SEG) ~= nil and s:find("..", 1, true) == nil
+end
+
 local function proxy(method, path, body, timeout)
 	local h = http()
 	local nixio = require "nixio"
@@ -88,10 +92,11 @@ local function proxy(method, path, body, timeout)
 	local secs = tonumber(timeout) or 8
 	local cmd, tmp
 	if body ~= nil and body ~= "" then
-		-- unique per pid + second + counter; created atomically with 0600 (384)
+		-- unique per pid + second + counter; nixio__check_mode takes decimal-coded
+		-- octal (600 -> 0600, NOT 384 — 384 fails digit<=7 validation with argerror).
 		_req_seq = _req_seq + 1
 		tmp = string.format("/tmp/.multidial_req.%d.%d.%d", nixio.getpid(), os.time(), _req_seq)
-		local f = nixio.open(tmp, "w", 384)
+		local f = nixio.open(tmp, "w", 600)
 		if not f then
 			return err_json("failed to buffer request", 500)
 		end
@@ -157,7 +162,7 @@ end
 function api_account(name)
 	local m = reqmethod()
 	if m == "DELETE" then
-		if not name or not name:match(SEG) then
+		if not valid_seg(name) then
 			return err_json("invalid account name")
 		end
 		proxy("DELETE", "/api/account/" .. name, nil, 30)
@@ -169,7 +174,7 @@ end
 -- POST   /dial/<device>/<stop|start|mark|rotate|reauth>
 -- DELETE /dial/<device>                                   -> decommission (delete one)
 function api_dial(device, action)
-	if not device or not device:match(SEG) then
+	if not valid_seg(device) then
 		return err_json("invalid device")
 	end
 	if reqmethod() == "DELETE" and not action then
