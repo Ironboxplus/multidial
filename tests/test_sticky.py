@@ -389,3 +389,6 @@ class TestBalanceMode:
         single = chain_rules.splitlines()[-1] + "\n"
         res4 = subprocess.run([awk_bin, awk_prog], input=single, text=True, capture_output=True)
         assert res4.returncode == 2 and res4.stdout == ""
+
+        assert 'conntrack -D -m "${_ct_mark}/${MMX_MASK}"' in script
+        assert script.index('conntrack -D -m') < script.index('has_sticky=0')

@@ -928,7 +928,8 @@ class TestStopDial:
         assert dial1["stopped"] is True
         assert dial1["online"] is False
         # mwan3 told to route around it
-        assert "mwan3 interface dial1 down" in r.commands
+        assert "mwan3 ifdown dial1" in r.commands
+        assert any("ACTION=ifdown" in c and "17-multidial-sticky" in c for c in r.commands)
 
     def test_stopped_dial_is_not_probed(self):
         t = FakeTransport()
@@ -948,7 +949,8 @@ class TestStopDial:
         d.stop_dial("dial1")
         d.start_dial("dial1")
         assert d.control.is_stopped("dial1") is False
-        assert "mwan3 interface dial1 up" in r.commands
+        assert "mwan3 ifup dial1" in r.commands
+        assert any("ACTION=ifup" in c and "17-multidial-sticky" in c for c in r.commands)
 
     def test_stop_reasserts_after_mwan3_restart(self):
         # mwan3 restart re-enables interfaces; keepalive must re-down a stopped dial
@@ -959,7 +961,7 @@ class TestStopDial:
         d._enforced_stopped.clear()  # simulate state lost by a restart
         r.commands.clear()
         d.tick()
-        assert "mwan3 interface dial1 down" in r.commands
+        assert "mwan3 ifdown dial1" in r.commands
 
 
 class TestDialNameGuard:
@@ -1020,8 +1022,8 @@ class TestMark:
 
 class TestHistory:
     def test_records_disconnect_transition(self):
-        # tick1: both online (baseline); tick2: dial0 goes net-down -> 'down' event
-        t = FakeTransport(get_seq=[(204, ""), (204, ""), (0, ""), (204, "")])
+        # tick1: both online (baseline); tick2: dial0 fails probe + retry -> 'down' event
+        t = FakeTransport(get_seq=[(204, ""), (204, ""), (0, ""), (0, ""), (204, "")])
         d = _daemon(transport=t)
         d.tick()
         d.tick()
@@ -1177,7 +1179,7 @@ class TestPerDialStats:
         assert any("dial0" in ln and "demo_user_a" in ln for ln in d.log_lines())
 
     def test_per_dial_down_counter(self):
-        t = FakeTransport(get_seq=[(204, ""), (204, ""), (0, ""), (204, "")])
+        t = FakeTransport(get_seq=[(204, ""), (204, ""), (0, ""), (0, ""), (204, "")])
         d = _daemon(transport=t)
         d.tick()  # baseline online
         d.tick()  # dial0 net_down -> down transition
@@ -1466,8 +1468,8 @@ class TestAuditRegressionFixes:
         r.responses[sqm.STATUS_PS_CMD] = (0, "100 root cake-autorate.sh /etc/cake-autorate/config.dial2.sh\n")
 
         d.tick()
-        assert "mwan3 interface dial0 down" in r.commands
-        assert "mwan3 interface dial1 down" in r.commands
+        assert "mwan3 ifdown dial0" in r.commands
+        assert "mwan3 ifdown dial1" in r.commands
         assert t.calls == []
         assert "/etc/init.d/cake-autorate start" not in r.commands
         snap = d.snapshot()
@@ -1477,8 +1479,8 @@ class TestAuditRegressionFixes:
         r.commands.clear()
         r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
         d.tick()
-        assert "mwan3 interface dial0 up" in r.commands
-        assert "mwan3 interface dial1 up" in r.commands
+        assert "mwan3 ifup dial0" in r.commands
+        assert "mwan3 ifup dial1" in r.commands
         assert len(t.calls) >= 2
 
     def test_heal_dead_autorate_skips_operator_stopped_dial(self):
@@ -1517,7 +1519,7 @@ class TestAuditRegressionFixes:
         r.commands.clear()
         r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
         d.tick()
-        assert "mwan3 interface dial1 down" in r.commands
+        assert "mwan3 ifdown dial1" in r.commands
 
     def test_refresh_iface_marks_preserves_cache_on_uci_failure(self):
         r = FakeRunner(mwan3=_sfx("uci_mwan3.txt"))
@@ -1692,3 +1694,112 @@ class TestBalanceModeApi:
         restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
         assert len(restore_cmds) == 1
         assert "--mode random --probability" in restore_cmds[0]
+
+
+class TestHealthFailoverAndRetry:
+    def test_single_transient_timeout_retried_without_false_down_or_isolation(self):
+        t = FakeTransport(get_seq=[
+            (204, ""), (204, ""),
+            (0, "", "timeout"), (204, ""), (204, ""),
+        ])
+        r = FakeRunner()
+        d = _daemon(runner=r, transport=t)
+        d.tick()
+        r.commands.clear()
+        d.tick()
+        assert d.history_events() == []
+        assert d.snapshot()["aggregate"]["online"] == 2
+        assert not any("ACTION=disconnected" in c for c in r.commands)
+        assert d._health_down == set()
+
+    def test_captive_auth_failure_immediately_isolates_and_recovery_restores(self):
+        class _PerDialTransport:
+            def __init__(self):
+                self.dial0_captive = True
+
+            def get(self, url, device, timeout=6, fwmark=0):
+                if device == "dial0" and self.dial0_captive:
+                    return (200, CAPTIVE_BODY)
+                return (204, "")
+
+            def post(self, url, fields, device, timeout=10, fwmark=0):
+                return (200, FAIL_JSON)
+
+        r = FakeRunner()
+        t = _PerDialTransport()
+        clk = StepClock(1000.0)
+        d = _daemon(runner=r, transport=t, clock=clk)
+        d.tick()
+        assert any("ACTION=disconnected" in c and "INTERFACE=dial0" in c for c in r.commands)
+        assert "dial0" in d._health_down
+        assert "dial1" not in d._health_down
+
+        r.commands.clear()
+        r.responses["cat /var/run/mwan3/iface_state/dial0 2>/dev/null"] = (0, "online\n")
+        clk.advance(10.0)
+        d.tick()
+        assert any("ACTION=disconnected" in c and "INTERFACE=dial0" in c for c in r.commands)
+
+        r.commands.clear()
+        t.dial0_captive = False
+        clk.advance(10.0)
+        d.tick()
+        assert any("ACTION=connected" in c and "INTERFACE=dial0" in c for c in r.commands)
+        assert "dial0" not in d._health_down
+
+    def test_persistent_net_down_isolates_on_second_tick_when_sibling_online(self):
+        class _OneDeadTransport:
+            def __init__(self):
+                self.dial0_dead = True
+
+            def get(self, url, device, timeout=6, fwmark=0):
+                if device == "dial0" and self.dial0_dead:
+                    return (0, "", "timeout")
+                return (204, "")
+
+            def post(self, url, fields, device, timeout=10, fwmark=0):
+                return (200, SUCCESS_JSON)
+
+        r = FakeRunner()
+        t = _OneDeadTransport()
+        d = _daemon(runner=r, transport=t)
+
+        d.tick()
+        assert not any("ACTION=disconnected" in c for c in r.commands)
+        assert "dial0" not in d._health_down
+
+        r.commands.clear()
+        d.tick()
+        assert any("ACTION=disconnected" in c and "INTERFACE=dial0" in c for c in r.commands)
+        assert "dial0" in d._health_down
+
+        r.commands.clear()
+        t.dial0_dead = False
+        d.tick()
+        assert any("ACTION=connected" in c and "INTERFACE=dial0" in c for c in r.commands)
+        assert "dial0" not in d._health_down
+
+    def test_global_probe_outage_does_not_isolate_all_dials(self):
+        class _AllDownTransport:
+            def get(self, url, device, timeout=6, fwmark=0):
+                return (0, "", "timeout")
+
+            def post(self, url, fields, device, timeout=10, fwmark=0):
+                return (0, "", "timeout")
+
+        r = FakeRunner()
+        d = _daemon(runner=r, transport=_AllDownTransport())
+        for _ in range(3):
+            d.tick()
+        assert not any("ACTION=disconnected" in c for c in r.commands)
+        assert d._health_down == set()
+
+    def test_stopped_dial_is_never_restored_by_health_recovery(self):
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        d._health_down.add("dial1")
+        d.stop_dial("dial1")
+        r.commands.clear()
+        d._restore_healthy_dial("dial1")
+        assert not any("ACTION=connected" in c for c in r.commands)

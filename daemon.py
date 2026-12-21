@@ -38,6 +38,14 @@ _OK = ("success", "already_online")
 # dial that comes back ONLINE on its own — clears the backoff immediately.
 _AUTH_BACKOFF_BASE = 30.0   # first retry waits this long after a failure
 _AUTH_BACKOFF_CAP = 600.0   # exponential (×2 each fail), capped at 10 minutes
+# Anti-flap probe retry: a heavily loaded dial hitting an upstream policer can
+# drop an occasional probe packet while healthy. Retry once before declaring a
+# dial offline, and require consecutive failed ticks before health-isolating on
+# NET_DOWN (captive auth failure isolates immediately).
+_PROBE_RETRIES = 1
+_PROBE_RETRY_DELAY = 1.0
+_FAILOVER_THRESHOLD = 2
+_HOTPLUG_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _USERID_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
@@ -122,6 +130,11 @@ class Daemon:
         self._dials: Dict[str, dict] = {}
         self._prev_online: Dict[str, bool] = {}
         self._enforced_stopped: set = set()
+        self._health_down: set = set()
+        self._fail_streak: Dict[str, int] = {}
+        self._probe_retries: int = _PROBE_RETRIES
+        self._probe_retry_delay: float = _PROBE_RETRY_DELAY
+        self._failover_threshold: int = _FAILOVER_THRESHOLD
         self._reconcile_count = 0
         self._reauth_count = 0
         self._last_tick = 0.0
@@ -349,10 +362,12 @@ class Daemon:
                 self.runner.run("/etc/init.d/mwan3 restart")
                 with self._lock:
                     self._enforced_stopped.clear()
+                    self._health_down.clear()
             elif rules_changed:
                 self.runner.run("/etc/init.d/mwan3 restart")
                 with self._lock:
                     self._enforced_stopped.clear()
+                    self._health_down.clear()
                 self.log("mwan3 rules updated (sticky/intranet) — restarted")
             elif tracking_changed:
                 for spec in specs:
@@ -566,18 +581,91 @@ class Daemon:
                 st["last_down_ts"] = self.clock()
             self.log(f"{dev} ({spec.account_userid}) {kind} ({detail})")
 
+    @staticmethod
+    def _mwan3_admin_down_cmds(dev: str) -> List[str]:
+        return [
+            f"mwan3 ifdown {dev}",
+            (
+                f"env -i PATH={_HOTPLUG_PATH} ACTION=ifdown INTERFACE={dev} DEVICE={dev} "
+                "/bin/sh /etc/hotplug.d/iface/17-multidial-sticky"
+            ),
+        ]
+
+    @staticmethod
+    def _mwan3_admin_up_cmds(dev: str) -> List[str]:
+        return [
+            f"mwan3 ifup {dev}",
+            (
+                f"env -i PATH={_HOTPLUG_PATH} ACTION=ifup INTERFACE={dev} DEVICE={dev} "
+                "/bin/sh /etc/hotplug.d/iface/17-multidial-sticky"
+            ),
+        ]
+
+    @staticmethod
+    def _mwan3_health_down_cmd(dev: str) -> str:
+        return (
+            f"env -i PATH={_HOTPLUG_PATH} ACTION=disconnected "
+            f"INTERFACE={dev} DEVICE={dev} /sbin/hotplug-call iface"
+        )
+
+    @staticmethod
+    def _mwan3_health_up_cmd(dev: str) -> str:
+        return (
+            f"env -i PATH={_HOTPLUG_PATH} ACTION=connected "
+            f"INTERFACE={dev} DEVICE={dev} /sbin/hotplug-call iface"
+        )
+
     def _enforce_admin_state(self, dev: str, stopped: bool) -> None:
         with self._uci_lock:
             with self._lock:
                 enforced = dev in self._enforced_stopped
             if stopped and not enforced:
-                self.runner.run(f"mwan3 interface {dev} down")
+                for cmd in self._mwan3_admin_down_cmds(dev):
+                    self.runner.run(cmd)
                 with self._lock:
                     self._enforced_stopped.add(dev)
+                    self._health_down.discard(dev)
+                    self._fail_streak.pop(dev, None)
             elif not stopped and enforced:
-                self.runner.run(f"mwan3 interface {dev} up")
+                for cmd in self._mwan3_admin_up_cmds(dev):
+                    self.runner.run(cmd)
                 with self._lock:
                     self._enforced_stopped.discard(dev)
+                    self._health_down.discard(dev)
+                    self._fail_streak.pop(dev, None)
+
+    def _isolate_unhealthy_dial(self, dev: str, detail: str) -> None:
+        with self._uci_lock:
+            if self.control.is_stopped(dev):
+                return
+            with self._lock:
+                if dev in self._enforced_stopped:
+                    return
+                already = dev in self._health_down
+            if not already:
+                self.runner.run(self._mwan3_health_down_cmd(dev))
+                with self._lock:
+                    self._health_down.add(dev)
+                self.log(f"{dev} isolated from mwan3 ({detail})")
+            else:
+                rc, st_out = self.runner.run(
+                    f"cat /var/run/mwan3/iface_state/{dev} 2>/dev/null"
+                )
+                if rc == 0 and st_out.strip() == "online":
+                    self.runner.run(self._mwan3_health_down_cmd(dev))
+                    self.log(f"{dev} re-isolated from mwan3 ({detail})")
+
+    def _restore_healthy_dial(self, dev: str) -> None:
+        with self._uci_lock:
+            if self.control.is_stopped(dev):
+                return
+            with self._lock:
+                if dev in self._enforced_stopped or dev not in self._health_down:
+                    return
+            self.runner.run(self._mwan3_health_up_cmd(dev))
+            with self._lock:
+                self._health_down.discard(dev)
+            self.log(f"{dev} recovered -> restored in mwan3")
 
     def _prune_state(self, planned: set) -> None:
         with self._lock:
@@ -586,6 +674,8 @@ class Daemon:
             self._dial_stats = {d: v for d, v in self._dial_stats.items() if d in planned}
             self._prev_online = {d: v for d, v in self._prev_online.items() if d in planned}
             self._enforced_stopped &= planned
+            self._health_down &= planned
+            self._fail_streak = {d: v for d, v in self._fail_streak.items() if d in planned}
             self._auth_backoff = {d: v for d, v in self._auth_backoff.items() if d in planned}
 
     # --- login backoff (禁止频繁登陆) -----------------------------------
@@ -614,6 +704,15 @@ class Daemon:
         dev = spec.device
         dlr = Dialer(spec, glb, transport=self.transport, fwmark=self._fwmark_for(dev))
         probe = dlr.probe()
+        if probe.status == NetStatus.NET_DOWN and self._probe_retries > 0:
+            for _ in range(self._probe_retries):
+                if self.control.is_stopped(dev):
+                    break
+                if self._probe_retry_delay > 0:
+                    self._sleep(self._probe_retry_delay)
+                probe = dlr.probe()
+                if probe.status != NetStatus.NET_DOWN:
+                    break
         now = self.clock()
         if probe.status == NetStatus.ONLINE:
             self._backoff_clear(dev)
@@ -652,6 +751,7 @@ class Daemon:
         if need_marks and specs:
             self._refresh_iface_marks()
         accounts_enabled = {a.name: a.enabled for a in cfg.accounts}
+        active_results: Dict[str, DialResult] = {}
         for spec in specs:
             dev = spec.device
             if only is not None and dev != only:
@@ -683,10 +783,29 @@ class Daemon:
                          f"[{result.outcome.value}] #{st['reauth']}")
             if self.control.is_stopped(dev):
                 continue
+            with self._lock:
+                if result.online:
+                    self._fail_streak[dev] = 0
+                else:
+                    self._fail_streak[dev] = self._fail_streak.get(dev, 0) + 1
+            active_results[dev] = result
             self._note_transition(spec, result.online, result.detail)
             self._set_dial(spec, online=result.online, authed=result.authed,
                            outcome=result.outcome.value if result.outcome else None,
                            detail=result.detail, stopped=False, mark=ctl.mark)
+
+        any_online = any(r.online for r in active_results.values())
+        for dev, res in active_results.items():
+            if res.online:
+                self._restore_healthy_dial(dev)
+                continue
+            with self._lock:
+                in_backoff = dev in self._auth_backoff
+                streak = self._fail_streak.get(dev, 0)
+            if in_backoff:
+                self._isolate_unhealthy_dial(dev, res.detail)
+            elif only is None and any_online and streak >= self._failover_threshold:
+                self._isolate_unhealthy_dial(dev, res.detail)
 
     # --- loop -----------------------------------------------------------
     def tick(self) -> bool:
@@ -848,9 +967,12 @@ class Daemon:
         self._require_dial(device)
         with self._uci_lock:
             self.control.set_stopped(device, True)
-            self.runner.run(f"mwan3 interface {device} down")
+            for cmd in self._mwan3_admin_down_cmds(device):
+                self.runner.run(cmd)
             with self._lock:
                 self._enforced_stopped.add(device)
+                self._health_down.discard(device)
+                self._fail_streak.pop(device, None)
                 if device in self._dials:
                     self._dials[device]["online"] = False
                     self._dials[device]["stopped"] = True
@@ -865,9 +987,12 @@ class Daemon:
         self._require_dial(device)
         with self._uci_lock:
             self.control.set_stopped(device, False)
-            self.runner.run(f"mwan3 interface {device} up")
+            for cmd in self._mwan3_admin_up_cmds(device):
+                self.runner.run(cmd)
             with self._lock:
                 self._enforced_stopped.discard(device)
+                self._health_down.discard(device)
+                self._fail_streak.pop(device, None)
                 if device in self._dials:
                     self._dials[device]["stopped"] = False
                     self._dials[device]["detail"] = "(re)starting"
@@ -956,6 +1081,7 @@ class Daemon:
         self.runner.run("/etc/init.d/mwan3 restart")
         with self._lock:
             self._enforced_stopped.clear()
+            self._health_down.clear()
             self._marks_dirty = True
         if self._cfg and self._cfg.globals.enabled and self._cfg.globals.balance_mode == "round_robin":
             self._sync_balance_mode("round_robin")
@@ -1051,6 +1177,7 @@ class Daemon:
                 self.runner.run("/etc/init.d/mwan3 start")
                 with self._lock:
                     self._enforced_stopped.clear()
+                    self._health_down.clear()
                     self._marks_dirty = True
             else:
                 self.runner.run("/etc/init.d/mwan3 stop")

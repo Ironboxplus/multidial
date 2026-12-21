@@ -41,6 +41,25 @@ config_load mwan3
 config_get_bool enabled "$INTERFACE" enabled 0
 [ "$enabled" -eq 1 ] || exit 0
 
+# Targeted conntrack flush on interface loss: delete ONLY flows marked for this
+# dead interface (leaving healthy sibling dials untouched) so established TCP /
+# UDP / QUIC flows fail fast and reconnect over a live dial instead of hanging
+# on stale CONNMARK bindings.
+case "$ACTION" in
+	disconnected|ifdown)
+		if command -v conntrack >/dev/null 2>&1; then
+			mwan3_get_iface_id _ct_id "$INTERFACE"
+			if [ -n "$_ct_id" ]; then
+				_ct_mark=$(mwan3_id2mask _ct_id MMX_MASK)
+				if [ -n "$_ct_mark" ] && [ "$_ct_mark" != "0x0" ]; then
+					conntrack -D -m "${_ct_mark}/${MMX_MASK}" >/dev/null 2>&1 || true
+					LOG notice "flushed conntrack for $INTERFACE (${_ct_mark}/${MMX_MASK}) after $ACTION"
+				fi
+			fi
+		fi
+		;;
+esac
+
 has_sticky=0
 check_sticky()
 {
