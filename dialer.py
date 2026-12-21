@@ -175,21 +175,24 @@ class _DeviceBoundConnection(http.client.HTTPConnection):
         )
 
 
-class _DeviceBoundHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host, device=None, fwmark=0, **kw):
-        super().__init__(host, **kw)
-        self._device = device
-        self._fwmark = fwmark
+if hasattr(http.client, "HTTPSConnection"):
+    class _DeviceBoundHTTPSConnection(http.client.HTTPSConnection):
+        def __init__(self, host, device=None, fwmark=0, **kw):
+            super().__init__(host, **kw)
+            self._device = device
+            self._fwmark = fwmark
 
-    def connect(self):
-        raw = _connect_bound_socket(
-            self.host, self.port, self._device, self._fwmark, self.timeout
-        )
-        try:
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
-        except Exception:
-            raw.close()
-            raise
+        def connect(self):
+            raw = _connect_bound_socket(
+                self.host, self.port, self._device, self._fwmark, self.timeout
+            )
+            try:
+                self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            except Exception:
+                raw.close()
+                raise
+else:  # OpenWrt python3-light built without python3-openssl
+    _DeviceBoundHTTPSConnection = None  # type: ignore[assignment,misc]
 
 
 class DeviceBoundTransport:
@@ -200,7 +203,12 @@ class DeviceBoundTransport:
         is_https = (u.scheme or "").lower() == "https"
         port = u.port or (443 if is_https else 80)
         path = u.path + (("?" + u.query) if u.query else "")
-        conn_cls = _DeviceBoundHTTPSConnection if is_https else _DeviceBoundConnection
+        if is_https:
+            if _DeviceBoundHTTPSConnection is None:
+                raise RuntimeError("HTTPS requires python3-openssl (ssl module unavailable)")
+            conn_cls = _DeviceBoundHTTPSConnection
+        else:
+            conn_cls = _DeviceBoundConnection
         conn = conn_cls(
             u.hostname, device=device, fwmark=fwmark, port=port, timeout=timeout
         )

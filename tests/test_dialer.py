@@ -309,3 +309,12 @@ class TestEnsureOnline:
         )
         assert code == 204 and body == ""
         assert seen == [("https", "portal.example.test", 443, "dial0", 0x500)]
+
+    def test_transport_reports_error_when_https_unavailable(self, monkeypatch):
+        from multidial import dialer as dl_mod
+
+        monkeypatch.setattr(dl_mod, "_DeviceBoundHTTPSConnection", None)
+        res = dl_mod.DeviceBoundTransport().get(
+            "https://portal.example.test/check", device="dial0", fwmark=0x500
+        )
+        assert res[0] == 0 and "python3-openssl" in res[2]
