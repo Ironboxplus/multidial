@@ -44,10 +44,30 @@ local function read_body()
 	return b or ""
 end
 
-local function err_json(msg)
+local HTTP_STATUS_TEXT = {
+	[400] = "Bad Request",
+	[404] = "Not Found",
+	[405] = "Method Not Allowed",
+	[500] = "Internal Server Error",
+	[502] = "Bad Gateway",
+}
+
+local function json_escape(s)
+	return tostring(s)
+		:gsub("\\", "\\\\")
+		:gsub('"', '\\"')
+		:gsub("\n", "\\n")
+		:gsub("\r", "\\r")
+		:gsub("\t", "\\t")
+		:gsub("[%z\1-\31]", function(c) return string.format("\\u%04x", c:byte()) end)
+end
+
+local function err_json(msg, status)
 	local h = http()
+	local code = status or 400
+	h.status(code, HTTP_STATUS_TEXT[code] or "Error")
 	h.prepare_content("application/json")
-	h.write('{"error":"' .. tostring(msg) .. '"}')
+	h.write('{"error":"' .. json_escape(msg) .. '"}')
 end
 
 -- limit query param, clamped to a sane integer (or "" if absent/invalid).
@@ -59,45 +79,76 @@ local function limit_qs()
 	return ""
 end
 
--- Forward (method, path[, body]) to the daemon via curl. The body, which may
--- carry a secret, goes through a temp file (--data-binary @file) so it never
--- appears on the command line or in `ps`. `path` is built only from fixed
--- literals + SEG-validated segments + integer limits, so the single-quoted url
--- has no injectable content.
-local function proxy(method, path, body)
+local _req_seq = 0
+
+-- Forward (method, path[, body[, timeout]]) to the daemon via curl. The body,
+-- which may carry a secret, goes through a mode-0600 temp file (--data-binary
+-- @file) so it never appears in `ps` and is unreadable by non-root users.
+-- `path` is built only from fixed literals + SEG-validated segments + integer
+-- limits, so the single-quoted url has no injectable content.
+local function valid_seg(s)
+	return type(s) == "string" and s ~= "." and s:match(SEG) ~= nil and s:find("..", 1, true) == nil
+end
+
+local function proxy(method, path, body, timeout)
 	local h = http()
+	local nixio = require "nixio"
 	local fs = require "nixio.fs"
 	local url = DAEMON .. path
+	local secs = tonumber(timeout) or 8
 	local cmd, tmp
 	if body ~= nil and body ~= "" then
-		-- every request is a fresh, unseeded Lua: math.random repeats, so two POSTs
-		-- in one second shared a file and one curl lost its body. The pid is unique.
-		tmp = string.format("/tmp/.multidial_req.%d.%d", require("nixio").getpid(), os.time())
-		fs.writefile(tmp, body)
+		-- unique per pid + second + counter; nixio__check_mode takes decimal-coded
+		-- octal (600 -> 0600, NOT 384 — 384 fails digit<=7 validation with argerror).
+		_req_seq = _req_seq + 1
+		tmp = string.format("/tmp/.multidial_req.%d.%d.%d", nixio.getpid(), os.time(), _req_seq)
+		local f = nixio.open(tmp, "w", 600)
+		if not f then
+			return err_json("failed to buffer request", 500)
+		end
+		local ok = f:writeall(body)
+		f:close()
+		if not ok then
+			fs.unlink(tmp)
+			return err_json("failed to buffer request", 500)
+		end
 		cmd = string.format(
-			"curl -s -m 8 -X %s -H 'Content-Type: application/json' --data-binary @%s '%s'",
-			method, tmp, url)
+			"curl -s -m %d -w '\\n__MD_HTTP_CODE__:%%{http_code}' -X %s -H 'Content-Type: application/json' --data-binary @%s '%s'",
+			secs, method, tmp, url)
 	elseif method ~= "GET" then
-		cmd = string.format("curl -s -m 8 -X %s '%s'", method, url)
+		cmd = string.format(
+			"curl -s -m %d -w '\\n__MD_HTTP_CODE__:%%{http_code}' -X %s '%s'",
+			secs, method, url)
 	else
-		cmd = string.format("curl -s -m 8 '%s'", url)
+		cmd = string.format(
+			"curl -s -m %d -w '\\n__MD_HTTP_CODE__:%%{http_code}' '%s'",
+			secs, url)
 	end
 	local p = io.popen(cmd)
-	local resp = p and p:read("*a") or ""
+	local raw = p and p:read("*a") or ""
 	if p then p:close() end
 	if tmp then fs.unlink(tmp) end
-	if resp == nil or resp == "" then
-		resp = '{"error":"daemon unreachable","dials":[],"accounts":[],' ..
-			'"aggregate":{"total":0,"online":0}}'
+
+	local resp, code_str = raw:match("^(.*)\n__MD_HTTP_CODE__:(%d%d%d)$")
+	local code = tonumber(code_str)
+	if not code or code == 0 or resp == nil or resp == "" then
+		h.status(502, "Bad Gateway")
+		h.prepare_content("application/json")
+		h.write('{"error":"daemon unreachable","dials":[],"accounts":[],' ..
+			'"aggregate":{"total":0,"online":0}}')
+		return
+	end
+	if code ~= 200 then
+		h.status(code, HTTP_STATUS_TEXT[code] or "Error")
 	end
 	h.prepare_content("application/json")
 	h.write(resp)
 end
 
 function api_status() proxy("GET", "/api/status") end
-function api_reauth() proxy("POST", "/api/reauth") end
-function api_reload() proxy("POST", "/api/reload") end
-function api_power()  proxy("POST", "/api/power", read_body()) end
+function api_reauth() proxy("POST", "/api/reauth", nil, 30) end
+function api_reload() proxy("POST", "/api/reload", nil, 30) end
+function api_power()  proxy("POST", "/api/power", read_body(), 15) end
 function api_sqm()    proxy("GET", "/api/sqm") end
 function api_log()    proxy("GET", "/api/log" .. limit_qs()) end
 function api_history() proxy("GET", "/api/history" .. limit_qs()) end
@@ -106,7 +157,7 @@ function api_traffic() proxy("GET", "/api/traffic") end
 -- GET /sticky -> settings + pins + health; POST /sticky -> partial update (JSON)
 function api_sticky()
 	if reqmethod() == "POST" then
-		proxy("POST", "/api/sticky", read_body())
+		proxy("POST", "/api/sticky", read_body(), 15)
 	else
 		proxy("GET", "/api/sticky")
 	end
@@ -117,28 +168,29 @@ end
 function api_account(name)
 	local m = reqmethod()
 	if m == "DELETE" then
-		if not name or not name:match(SEG) then
+		if not valid_seg(name) then
 			return err_json("invalid account name")
 		end
-		proxy("DELETE", "/api/account/" .. name)
+		proxy("DELETE", "/api/account/" .. name, nil, 30)
 	else
-		proxy("POST", "/api/account", read_body())
+		proxy("POST", "/api/account", read_body(), 15)
 	end
 end
 
 -- POST   /dial/<device>/<stop|start|mark|rotate|reauth>
 -- DELETE /dial/<device>                                   -> decommission (delete one)
 function api_dial(device, action)
-	if not device or not device:match(SEG) then
+	if not valid_seg(device) then
 		return err_json("invalid device")
 	end
 	if reqmethod() == "DELETE" and not action then
-		return proxy("DELETE", "/api/dial/" .. device)
+		return proxy("DELETE", "/api/dial/" .. device, nil, 30)
 	end
 	if action ~= "stop" and action ~= "start" and action ~= "mark"
 		and action ~= "rotate" and action ~= "reauth" then
 		return err_json("invalid action")
 	end
 	local body = (action == "mark") and read_body() or nil
-	proxy("POST", "/api/dial/" .. device .. "/" .. action, body)
+	local timeout = (action == "reauth" or action == "rotate") and 25 or 15
+	proxy("POST", "/api/dial/" .. device .. "/" .. action, body, timeout)
 end

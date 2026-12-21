@@ -1332,7 +1332,7 @@ class TestStickyApi:
         d, r = _sticky_daemon()
         status, _, body = route(d, "POST", "/api/sticky", json.dumps({"sticky_ranges": []}))
         assert status == 200
-        assert "uci set multidial.globals.sticky_ranges=''" in r.commands
+        assert "uci set multidial.globals.sticky_ranges='none'" in r.commands
         assert json.loads(body)["service"]["ranges"] == []
 
     @pytest.mark.parametrize("payload", [
@@ -1409,3 +1409,286 @@ class TestSingleDialReauth:
         t.calls.clear()
         d.reauth_dial("dial1")
         assert t.calls == []
+
+
+class TestAuditRegressionFixes:
+    def test_non_contiguous_dial6_uses_real_mwan3_fwmark(self):
+        seen = []
+
+        class RecordingTransport(FakeTransport):
+            def get(self, url, device, timeout=6, fwmark=0):
+                seen.append((device, fwmark))
+                return super().get(url, device, timeout=timeout, fwmark=fwmark)
+
+        r = FakeRunner()
+        r.responses["uci show mwan3"] = (0, _sfx("uci_mwan3.txt"))
+        t = RecordingTransport()
+        d = _daemon(runner=r, transport=t)
+        d.control.register("dial6", account="acct_a", slot=6, index=2)
+        d.tick()
+        dial6_marks = [m for dev, m in seen if dev == "dial6"]
+        assert dial6_marks and all(m == 0x500 for m in dial6_marks)
+
+    def test_rotate_mac_uses_incremental_reload_and_validates_before_persist(self):
+        from multidial.config import ConfigError
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        r.commands.clear()
+        d.rotate_mac("dial1")
+        assert "ubus call network reload" in r.commands
+        assert "/etc/init.d/network reload" not in r.commands
+
+        for _ in range(13):
+            d.rotate_mac("dial1")
+        assert d.control.get_rotation("dial1") == 14
+        r.commands.clear()
+        with pytest.raises(ConfigError):
+            d.rotate_mac("dial1")
+        assert d.control.get_rotation("dial1") == 14
+        assert r.commands == []
+        d.tick()
+
+    def test_disabled_account_stops_dials_and_excludes_from_autorate_heal(self):
+        r = FakeRunner(mwan3=MWAN3_SHOW + MWAN3_RULES_SHOW)
+        t = FakeTransport()
+        d = _daemon(runner=r, transport=t)
+        d.tick()
+        r.commands.clear()
+        t.calls.clear()
+        r.responses["uci show multidial"] = (
+            0, MULTIDIAL_SHOW + "multidial.acct_a.enabled='0'\n"
+        )
+        r.responses["uci -q show sqm.dial0"] = (0, "sqm.dial0=queue\n")
+        r.responses["uci -q show cake-autorate.dial0"] = (0, "cake-autorate.dial0=cake_autorate\n")
+        r.responses["uci -q show sqm.dial1"] = (0, "sqm.dial1=queue\n")
+        r.responses["uci -q show cake-autorate.dial1"] = (0, "cake-autorate.dial1=cake_autorate\n")
+        r.responses[sqm.STATUS_PS_CMD] = (0, "100 root cake-autorate.sh /etc/cake-autorate/config.dial2.sh\n")
+
+        d.tick()
+        assert "mwan3 interface dial0 down" in r.commands
+        assert "mwan3 interface dial1 down" in r.commands
+        assert t.calls == []
+        assert "/etc/init.d/cake-autorate start" not in r.commands
+        snap = d.snapshot()
+        assert snap["aggregate"]["online"] == 0
+        assert all(x["stopped"] and x["detail"] == "account disabled" for x in snap["dials"])
+
+        r.commands.clear()
+        r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
+        d.tick()
+        assert "mwan3 interface dial0 up" in r.commands
+        assert "mwan3 interface dial1 up" in r.commands
+        assert len(t.calls) >= 2
+
+    def test_heal_dead_autorate_skips_operator_stopped_dial(self):
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        d.stop_dial("dial1")
+        r.commands.clear()
+        for dev in ("dial0", "dial1"):
+            r.responses[f"uci -q show sqm.{dev}"] = (0, f"sqm.{dev}=queue\n")
+            r.responses[f"uci -q show cake-autorate.{dev}"] = (0, f"cake-autorate.{dev}=cake_autorate\n")
+        r.responses[sqm.STATUS_PS_CMD] = (0, "100 root cake-autorate.sh /etc/cake-autorate/config.dial0.sh\n")
+        d.tick()
+        assert "/etc/init.d/cake-autorate start" not in r.commands
+
+    def test_power_off_stops_cake_autorate(self):
+        r = FakeRunner()
+        d = _daemon(runner=r)
+        d.tick()
+        r.commands.clear()
+        d.set_power(False)
+        assert "/etc/init.d/mwan3 stop" in r.commands
+        assert "/etc/init.d/cake-autorate stop 2>/dev/null || true" in r.commands
+
+    def test_power_cycle_re_enforces_stopped_dials_after_mwan3_start(self):
+        r = FakeRunner(mwan3=MWAN3_SHOW + MWAN3_RULES_SHOW)
+        d = _daemon(runner=r)
+        d.tick()
+        d.stop_dial("dial1")
+        assert "dial1" in d._enforced_stopped
+
+        d.set_power(False)
+        d.set_power(True)
+        assert "dial1" not in d._enforced_stopped
+
+        r.commands.clear()
+        r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
+        d.tick()
+        assert "mwan3 interface dial1 down" in r.commands
+
+    def test_refresh_iface_marks_preserves_cache_on_uci_failure(self):
+        r = FakeRunner(mwan3=_sfx("uci_mwan3.txt"))
+        d = _daemon(runner=r)
+        marks = d._refresh_iface_marks()
+        assert marks["dial6"] == 0x500
+        assert d._marks_dirty is False
+
+        d._marks_dirty = True
+        r.responses["uci show mwan3"] = (1, "uci: Parse error")
+        cached = d._refresh_iface_marks()
+        assert cached["dial6"] == 0x500
+        assert d._iface_marks["dial6"] == 0x500
+        assert d._marks_dirty is True
+
+    def test_set_sticky_commit_failure_does_not_mutate_globals(self):
+        d, r = _sticky_daemon()
+        r.responses["uci commit multidial"] = (1, "disk full")
+        with pytest.raises(RuntimeError, match="uci commit multidial failed"):
+            d.set_sticky({"sticky_timeout": 1800, "balance_mode": "round_robin"})
+        assert "uci revert multidial" in r.commands
+        assert d._globals().sticky_timeout == 600
+        assert d._globals().balance_mode == "random"
+
+
+class TestBalanceModeApi:
+    def test_hot_swap_round_robin_and_back_without_restarts(self):
+        d, r = _sticky_daemon()
+        d._apply_event.clear()
+
+        status, _, body = route(
+            d, "POST", "/api/sticky", json.dumps({"balance_mode": "round_robin"})
+        )
+        assert status == 200
+        assert _writes(r) == [
+            "uci set multidial.globals.balance_mode='round_robin'",
+            "uci commit multidial",
+        ]
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode nth --every 5 --packet 0" in restore_cmds[0]
+        assert "--mode nth --every 2 --packet 0" in restore_cmds[0]
+        assert "/etc/init.d/mwan3 restart" not in r.commands
+        assert "/etc/init.d/dnsmasq restart" not in r.commands
+        assert not d._apply_event.is_set()
+        assert d.snapshot()["policy"]["balance_mode"] == "round_robin"
+
+        rr_mangle = sticky.rewrite_policy_balance_script(
+            _sfx("mangle_broken.txt"), mode="round_robin"
+        ).replace(" --packet 0", "")
+        r.responses[sticky.MANGLE_CMD] = (0, rr_mangle)
+        r.responses["uci show multidial"] = (
+            0, MULTIDIAL_SHOW + "multidial.globals.balance_mode='round_robin'\n"
+        )
+        r.commands.clear()
+
+        assert d.tick() is False
+        assert "/etc/init.d/dnsmasq restart" not in r.commands
+        assert not any(c.startswith("iptables-restore") for c in r.commands)
+
+        r.responses["uci show multidial"] = (
+            0,
+            MULTIDIAL_SHOW
+            + "multidial.globals.balance_mode='round_robin'\n"
+            + "multidial.globals.interval='25'\n",
+        )
+        assert d.tick() is True
+
+        r.commands.clear()
+        status, _, body = route(
+            d, "POST", "/api/sticky", json.dumps({"balance_mode": "random"})
+        )
+        assert status == 200
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode random --probability" in restore_cmds[0]
+        assert "--mode nth" not in restore_cmds[0]
+        assert "/etc/init.d/mwan3 restart" not in r.commands
+
+    def test_tick_self_heals_round_robin_if_mwan3_resets_to_random(self):
+        d, r = _sticky_daemon()
+        r.responses["uci show multidial"] = (
+            0, MULTIDIAL_SHOW + "multidial.globals.balance_mode='round_robin'\n"
+        )
+        r.commands.clear()
+        d.tick()
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode nth --every 5 --packet 0" in restore_cmds[0]
+
+    def test_rejects_invalid_balance_mode(self):
+        d, r = _sticky_daemon()
+        status, _, _ = route(
+            d, "POST", "/api/sticky", json.dumps({"balance_mode": "invalid"})
+        )
+        assert status == 400
+        assert _writes(r) == []
+
+    def test_transient_random_apply_failure_retries_on_next_tick(self):
+        d, r = _sticky_daemon()
+        rr_mangle = sticky.rewrite_policy_balance_script(
+            _sfx("mangle_broken.txt"), mode="round_robin"
+        ).replace(" --packet 0", "")
+        r.responses[sticky.MANGLE_CMD] = (0, rr_mangle)
+        d._globals().balance_mode = "round_robin"
+
+        orig_run = r.run
+        fail_restore = {"flag": True}
+
+        def flaky_run(cmd):
+            if cmd.startswith("iptables-restore") and fail_restore["flag"]:
+                r.commands.append(cmd)
+                return (1, "Another app is currently holding the xtables lock")
+            return orig_run(cmd)
+
+        r.run = flaky_run
+        r.commands.clear()
+        status, _, _ = route(d, "POST", "/api/sticky", json.dumps({"balance_mode": "random"}))
+        assert status == 200
+        assert d._balance_dirty is True
+
+        fail_restore["flag"] = False
+        r.commands.clear()
+        r.responses["uci show multidial"] = (0, MULTIDIAL_SHOW)
+        d.tick()
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode random --probability" in restore_cmds[0]
+        assert d._balance_dirty is False
+
+        r.responses[sticky.MANGLE_CMD] = (0, _sfx("mangle_broken.txt"))
+        r.commands.clear()
+        d.tick()
+        assert sticky.MANGLE_CMD not in r.commands
+
+    def test_sync_balance_mode_holds_mwan3_flock_around_read_and_write(self, tmp_path):
+        import contextlib
+        from multidial.daemon import _mwan3_flock
+
+        d, r = _sticky_daemon()
+        events = []
+
+        @contextlib.contextmanager
+        def tracking_lock():
+            events.append("lock_enter")
+            with _mwan3_flock(str(tmp_path / "procd_mwan3.lock")):
+                yield
+            events.append("lock_exit")
+
+        orig_run = r.run
+
+        def logging_run(cmd):
+            if cmd == sticky.MANGLE_CMD:
+                events.append("read")
+            elif cmd.startswith("iptables-restore"):
+                events.append("write")
+            return orig_run(cmd)
+
+        d._mwan3_lock = tracking_lock
+        r.run = logging_run
+        assert d._sync_balance_mode("round_robin", force=True) is True
+        assert events == ["lock_enter", "read", "write", "lock_exit"]
+
+    def test_first_tick_heals_stale_round_robin_when_config_is_random(self):
+        r = FakeRunner()
+        rr_mangle = sticky.rewrite_policy_balance_script(
+            _sfx("mangle_broken.txt"), mode="round_robin"
+        ).replace(" --packet 0", "")
+        r.responses[sticky.MANGLE_CMD] = (0, rr_mangle)
+        d = _daemon(runner=r)
+        d.tick()
+        restore_cmds = [c for c in r.commands if c.startswith("iptables-restore -T mangle -w -n")]
+        assert len(restore_cmds) == 1
+        assert "--mode random --probability" in restore_cmds[0]

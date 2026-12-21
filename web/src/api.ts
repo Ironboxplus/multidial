@@ -35,7 +35,9 @@ export interface Dial {
 export interface RoutingPolicy {
   intranet_sticky: boolean
   intranet_ranges: string[]
+  sticky_ranges?: string[]
   sticky_timeout: number
+  balance_mode?: BalanceMode
   dns_rebind_domains: string[]
 }
 
@@ -85,8 +87,8 @@ async function asJson<T>(r: Response): Promise<T> {
   return r.json() as Promise<T>
 }
 
-// The LuCI proxy answers 200 with the daemon's body whatever its status, so a
-// daemon 400/500 only shows up as an `error` field.
+// Keep the body `error` check as defense-in-depth alongside real HTTP status
+// codes forwarded by the LuCI proxy.
 async function asJsonStrict<T>(r: Response): Promise<T> {
   const body = await asJson<T & { error?: string }>(r)
   if (body && typeof body.error === 'string') throw new Error(body.error)
@@ -103,45 +105,45 @@ const jsonPost = (path: string, body?: unknown) =>
 // --- status + whole-daemon control ---
 export function getStatus(): Promise<Snapshot> {
   return fetch(`${API}/status`, { headers: { Accept: 'application/json' } }).then(
-    asJson<Snapshot>,
+    asJsonStrict<Snapshot>,
   )
 }
 
 export function reauth(): Promise<Snapshot> {
-  return jsonPost('/reauth').then(asJson<Snapshot>)
+  return jsonPost('/reauth').then(asJsonStrict<Snapshot>)
 }
 
 export function reload(): Promise<Snapshot> {
-  return jsonPost('/reload').then(asJson<Snapshot>)
+  return jsonPost('/reload').then(asJsonStrict<Snapshot>)
 }
 
 export function setPower(enabled: boolean): Promise<Snapshot> {
-  return jsonPost('/power', { enabled }).then(asJson<Snapshot>)
+  return jsonPost('/power', { enabled }).then(asJsonStrict<Snapshot>)
 }
 
 // --- per-dial actions ---
 export function stopDial(device: string): Promise<Snapshot> {
-  return jsonPost(`/dial/${encodeURIComponent(device)}/stop`).then(asJson<Snapshot>)
+  return jsonPost(`/dial/${encodeURIComponent(device)}/stop`).then(asJsonStrict<Snapshot>)
 }
 
 export function startDial(device: string): Promise<Snapshot> {
-  return jsonPost(`/dial/${encodeURIComponent(device)}/start`).then(asJson<Snapshot>)
+  return jsonPost(`/dial/${encodeURIComponent(device)}/start`).then(asJsonStrict<Snapshot>)
 }
 
 // Re-authenticate ONE dial.
 export function reauthDial(device: string): Promise<Snapshot> {
-  return jsonPost(`/dial/${encodeURIComponent(device)}/reauth`).then(asJson<Snapshot>)
+  return jsonPost(`/dial/${encodeURIComponent(device)}/reauth`).then(asJsonStrict<Snapshot>)
 }
 
 export function markDial(device: string, mark: string): Promise<Snapshot> {
   return jsonPost(`/dial/${encodeURIComponent(device)}/mark`, { mark }).then(
-    asJson<Snapshot>,
+    asJsonStrict<Snapshot>,
   )
 }
 
 // Rotate a blocked dial to a fresh MAC the AC has never seen (recovery).
 export function rotateDial(device: string): Promise<Snapshot> {
-  return jsonPost(`/dial/${encodeURIComponent(device)}/rotate`).then(asJson<Snapshot>)
+  return jsonPost(`/dial/${encodeURIComponent(device)}/rotate`).then(asJsonStrict<Snapshot>)
 }
 
 // Decommission ONE dial (the only delete path; lowering the count never deletes).
@@ -149,19 +151,19 @@ export function decommissionDial(device: string): Promise<Snapshot> {
   return fetch(`${API}/dial/${encodeURIComponent(device)}`, {
     method: 'DELETE',
     headers: { Accept: 'application/json' },
-  }).then(asJson<Snapshot>)
+  }).then(asJsonStrict<Snapshot>)
 }
 
 // --- account CRUD ---
 export function saveAccount(input: AccountInput): Promise<Snapshot> {
-  return jsonPost('/account', input).then(asJson<Snapshot>)
+  return jsonPost('/account', input).then(asJsonStrict<Snapshot>)
 }
 
 export function deleteAccount(name: string): Promise<Snapshot> {
   return fetch(`${API}/account/${encodeURIComponent(name)}`, {
     method: 'DELETE',
     headers: { Accept: 'application/json' },
-  }).then(asJson<Snapshot>)
+  }).then(asJsonStrict<Snapshot>)
 }
 
 // --- SQM status ---
@@ -200,20 +202,20 @@ export interface SqmStatus {
 
 export function getSqm(): Promise<SqmStatus> {
   return fetch(`${API}/sqm`, { headers: { Accept: 'application/json' } }).then(
-    asJson<SqmStatus>,
+    asJsonStrict<SqmStatus>,
   )
 }
 
 // --- log + history ---
 export function getLog(limit = 200): Promise<string[]> {
   return fetch(`${API}/log?limit=${limit}`, { headers: { Accept: 'application/json' } })
-    .then(asJson<{ lines: string[] }>)
+    .then(asJsonStrict<{ lines: string[] }>)
     .then((d) => d.lines)
 }
 
 export function getHistory(limit = 50): Promise<HistoryEvent[]> {
   return fetch(`${API}/history?limit=${limit}`, { headers: { Accept: 'application/json' } })
-    .then(asJson<{ events: HistoryEvent[] }>)
+    .then(asJsonStrict<{ events: HistoryEvent[] }>)
     .then((d) => d.events)
 }
 
@@ -221,7 +223,7 @@ export function getHistory(limit = 50): Promise<HistoryEvent[]> {
 
 export interface Traffic {
   ts: number
-  dials: Record<string, { down_bytes: number; up_bytes: number }>
+  dials: Record<string, { down_bytes?: number; up_bytes?: number }>
 }
 
 export function getTraffic(): Promise<Traffic> {
@@ -243,8 +245,11 @@ export interface StickyHealth {
   ok: boolean
 }
 
+export type BalanceMode = 'random' | 'round_robin'
+
 export interface Sticky {
   timeout: number
+  balance?: { mode: BalanceMode; active: string }
   intranet: { enabled: boolean; ranges: string[] }
   service: { ranges: string[]; domains: string[] }
   domains_supported: boolean
@@ -257,6 +262,7 @@ export interface StickyPatch {
   sticky_ranges?: string[]
   sticky_domains?: string[]
   sticky_timeout?: number
+  balance_mode?: BalanceMode
 }
 
 export function getSticky(): Promise<Sticky> {

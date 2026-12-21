@@ -144,6 +144,25 @@ def classify_auth_result(result_str: str, message: str) -> AuthOutcome:
 
 
 # --- real transport (device-bound) --------------------------------------
+def _connect_bound_socket(host: str, port: int, device: Optional[str], fwmark: int, timeout):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if device:
+            s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, device.encode() + b"\0")
+        if fwmark:
+            # Route via the dial's own mwan3 table even when mwan3 thinks the
+            # dial is OFFLINE — without this the packet is blackholed and the
+            # dial can never re-authenticate (see MWAN3_MARK_STRIDE note).
+            s.setsockopt(socket.SOL_SOCKET, SO_MARK, fwmark)
+        if timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            s.settimeout(timeout)
+        s.connect((host, port))
+        return s
+    except Exception:
+        s.close()
+        raise
+
+
 class _DeviceBoundConnection(http.client.HTTPConnection):
     def __init__(self, host, device=None, fwmark=0, **kw):
         super().__init__(host, **kw)
@@ -151,28 +170,38 @@ class _DeviceBoundConnection(http.client.HTTPConnection):
         self._fwmark = fwmark
 
     def connect(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if self._device:
-            s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, self._device.encode() + b"\0")
-        if self._fwmark:
-            # Route via the dial's own mwan3 table even when mwan3 thinks the
-            # dial is OFFLINE — without this the packet is blackholed and the
-            # dial can never re-authenticate (see MWAN3_MARK_STRIDE note).
-            s.setsockopt(socket.SOL_SOCKET, SO_MARK, self._fwmark)
-        if self.timeout is not None:
-            s.settimeout(self.timeout)
-        s.connect((self.host, self.port))
-        self.sock = s
+        self.sock = _connect_bound_socket(
+            self.host, self.port, self._device, self._fwmark, self.timeout
+        )
+
+
+class _DeviceBoundHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, device=None, fwmark=0, **kw):
+        super().__init__(host, **kw)
+        self._device = device
+        self._fwmark = fwmark
+
+    def connect(self):
+        raw = _connect_bound_socket(
+            self.host, self.port, self._device, self._fwmark, self.timeout
+        )
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
 
 
 class DeviceBoundTransport:
-    """HTTP GET/POST pinned to a device via SO_BINDTODEVICE (needs CAP_NET_RAW)."""
+    """HTTP/HTTPS GET/POST pinned to a device via SO_BINDTODEVICE (needs CAP_NET_RAW)."""
 
     def _request(self, method, url, device, timeout, body=None, headers=None, fwmark=0):
         u = urllib.parse.urlsplit(url)
-        port = u.port or (443 if u.scheme == "https" else 80)
+        is_https = (u.scheme or "").lower() == "https"
+        port = u.port or (443 if is_https else 80)
         path = u.path + (("?" + u.query) if u.query else "")
-        conn = _DeviceBoundConnection(
+        conn_cls = _DeviceBoundHTTPSConnection if is_https else _DeviceBoundConnection
+        conn = conn_cls(
             u.hostname, device=device, fwmark=fwmark, port=port, timeout=timeout
         )
         try:
@@ -218,7 +247,8 @@ class DeviceBoundTransport:
 
 # --- the dialer ---------------------------------------------------------
 class Dialer:
-    def __init__(self, spec: DialSpec, glb: Globals, transport=None):
+    def __init__(self, spec: DialSpec, glb: Globals, transport=None,
+                 fwmark: Optional[int] = None):
         self.spec = spec
         self.glb = glb
         self.transport = transport or DeviceBoundTransport()
@@ -226,7 +256,14 @@ class Dialer:
         # This dial's mwan3 egress fwmark — stamped on every probe/login socket
         # so they route via the dial's own table even while mwan3 deems the dial
         # offline (see MWAN3_MARK_STRIDE: without it, re-auth deadlocks).
-        self.fwmark = (spec.slot + 1) * MWAN3_MARK_STRIDE
+        # Prefer the real mark resolved from /etc/config/mwan3 interface order
+        # (non-contiguous slots like dial0,1,2,3,6 or leading native wan sections
+        # shift iface_id away from slot+1); fall back to (slot+1)*0x100 when
+        # constructed standalone without mwan3 UCI context.
+        self.fwmark = (
+            int(fwmark) if fwmark is not None
+            else (spec.slot + 1) * MWAN3_MARK_STRIDE
+        )
 
     def _http_result(self, result) -> Tuple[int, str, str]:
         if not isinstance(result, tuple):

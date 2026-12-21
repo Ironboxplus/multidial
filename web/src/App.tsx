@@ -124,6 +124,9 @@ function App() {
       s && {
         ...s,
         timeout: patch.sticky_timeout ?? s.timeout,
+        balance: patch.balance_mode
+          ? { mode: patch.balance_mode, active: patch.balance_mode }
+          : s.balance,
         intranet: { ...s.intranet, ranges: patch.intranet_ranges ?? s.intranet.ranges },
         service: {
           ranges: patch.sticky_ranges ?? s.service.ranges,
@@ -345,22 +348,27 @@ function App() {
             {/* parked: disabled or zero-dial accounts, plus add */}
             {status && (
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                {parked.map((a) => (
-                  <AccountPopover
-                    key={a.name}
-                    a={a}
-                    onSave={(input) => saveAcc(input, `${a.name} 已更新`)}
-                    onDelete={() => run('acc', () => deleteAccount(a.name), `已删除 ${a.name}`)}
-                    triggerClass="flex items-center gap-2 rounded-full border border-dashed border-border px-3 py-1 text-xs text-muted-foreground hover:text-foreground"
-                    trigger={
-                      <>
-                        <Pause className="h-3 w-3" />
-                        {a.name} · {a.userid}
-                        <span className="text-muted-foreground/60">{a.enabled ? '0 条线' : '已停用'}</span>
-                      </>
-                    }
-                  />
-                ))}
+                {parked.map((a) => {
+                  const paused = dials.filter((d) => d.account_name === a.name).length
+                  return (
+                    <AccountPopover
+                      key={a.name}
+                      a={a}
+                      onSave={(input) => saveAcc(input, `${a.name} 已更新`)}
+                      onDelete={() => run('acc', () => deleteAccount(a.name), `已删除 ${a.name}`)}
+                      triggerClass="flex items-center gap-2 rounded-full border border-dashed border-border px-3 py-1 text-xs text-muted-foreground hover:text-foreground"
+                      trigger={
+                        <>
+                          <Pause className="h-3 w-3" />
+                          {a.name} · {a.userid}
+                          <span className="text-muted-foreground/60">
+                            {a.enabled ? '0 条线' : paused ? `已停用 · ${paused} 条线已暂停` : '已停用'}
+                          </span>
+                        </>
+                      }
+                    />
+                  )
+                })}
                 <AccountPopover
                   onSave={(input) => saveAcc(input, '已添加账号')}
                   triggerClass="flex items-center gap-1.5 rounded-full border border-dashed border-border px-3 py-1 text-xs text-muted-foreground hover:border-foreground/40 hover:text-foreground"

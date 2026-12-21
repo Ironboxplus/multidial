@@ -78,21 +78,32 @@ class ControlStore:
                 if isinstance(v, dict)
             }
 
-    def save(self) -> None:
+    def _save_locked(self) -> None:
+        """Persist current control map atomically while caller holds `self._lock`.
+
+        Holding the lock across write+replace guarantees two threads can never
+        race on the temp file or overwrite a newer state with an older snapshot.
+        """
         if not self.path:
             return
-        with self._lock:
-            data = {dev: asdict(c) for dev, c in self._controls.items()}
+        data = {dev: asdict(c) for dev, c in self._controls.items()}
+        tmp = f"{self.path}.{threading.get_ident()}.tmp"
         try:
             d = os.path.dirname(self.path)
             if d:
                 os.makedirs(d, exist_ok=True)
-            tmp = f"{self.path}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, self.path)
         except OSError:
-            pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def save(self) -> None:
+        with self._lock:
+            self._save_locked()
 
     def get(self, device: str) -> DialControl:
         with self._lock:
@@ -111,7 +122,7 @@ class ControlStore:
                 c = DialControl()
                 self._controls[device] = c
             c.stopped = stopped
-        self.save()
+            self._save_locked()
 
     def set_mark(self, device: str, mark: str) -> None:
         with self._lock:
@@ -121,7 +132,7 @@ class ControlStore:
                 self._controls[device] = c
             c.mark = mark
             c.mark_ts = self._clock()
-        self.save()
+            self._save_locked()
 
     def all(self) -> Dict[str, DialControl]:
         with self._lock:
@@ -147,15 +158,15 @@ class ControlStore:
             c.account = account
             c.slot = slot
             c.index = index
-        self.save()
+            self._save_locked()
 
     def deregister(self, device: str) -> None:
         """Forget a dial entirely (explicit decommission, the only delete path)."""
         with self._lock:
             existed = device in self._controls
             self._controls.pop(device, None)
-        if existed:
-            self.save()
+            if existed:
+                self._save_locked()
 
     def is_provisioned(self, device: str) -> bool:
         with self._lock:
@@ -184,7 +195,7 @@ class ControlStore:
             c = self._ensure(device)
             c.mac_rotation = int(c.mac_rotation) + 1
             new = c.mac_rotation
-        self.save()
+            self._save_locked()
         return new
 
     def set_sqm_provisioned(self, device: str, value: bool = True) -> None:
@@ -197,7 +208,7 @@ class ControlStore:
         with self._lock:
             c = self._ensure(device)
             c.sqm_provisioned = bool(value)
-        self.save()
+            self._save_locked()
 
     def prune(self, valid_devices) -> None:
         """Drop NON-provisioned control rows for devices not in `valid_devices`.
@@ -212,8 +223,8 @@ class ControlStore:
                      if not c.provisioned and d not in valid]
             for d in stale:
                 del self._controls[d]
-        if stale:
-            self.save()
+            if stale:
+                self._save_locked()
 
 
 # --- connectivity history ----------------------------------------------
@@ -270,7 +281,7 @@ class LogBuffer:
         line = f"[{ts}] {msg}"
         with self._lock:
             self._lines.append(line)
-        self._to_file(line)
+            self._to_file(line)
 
     def _to_file(self, line: str) -> None:
         if not self.path:

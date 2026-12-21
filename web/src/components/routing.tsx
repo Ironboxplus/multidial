@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowRight, Globe, Pin, Shuffle, TriangleAlert, X } from 'lucide-react'
-import type { Dial, Sticky, StickyPatch } from '@/api'
+import type { BalanceMode, Dial, Sticky, StickyPatch } from '@/api'
 import { isCidr, isDomain, pinsByClient } from '@/lib/model'
 import { cn } from '@/lib/utils'
 import { LineBadge } from '@/components/line-badge'
@@ -16,13 +16,32 @@ const TIMEOUTS: [number, string][] = [
   [3600, '60 分'],
 ]
 
-const INTRA_RULES = ['md_intra0', 'md_intra1']
+const BALANCE_OPTS: [BalanceMode, string][] = [
+  ['random', '随机均衡'],
+  ['round_robin', '顺序回环'],
+]
+
 const SVC_RULES = ['md_svc']
+
+function intraRulesOf(sticky: Sticky): string[] {
+  const seen = new Set<string>()
+  for (const r of Object.keys(sticky.health)) {
+    if (r.startsWith('md_intra')) seen.add(r)
+  }
+  for (const p of sticky.pins) {
+    if (p.rule.startsWith('md_intra')) seen.add(p.rule)
+  }
+  if (!seen.size) {
+    sticky.intranet.ranges.forEach((_, i) => seen.add(`md_intra${i}`))
+  }
+  return [...seen].sort((a, b) => Number(a.slice(8)) - Number(b.slice(8)))
+}
 
 // ─── routing: rules in match order, each pointing at where traffic goes ─────
 
 export function Routing({ dials, sticky, save }: { dials: Dial[]; sticky: Sticky | null; save: SaveSticky }) {
   const live = dials.filter((d) => d.online && !d.stopped)
+  const intraRules = useMemo(() => (sticky ? intraRulesOf(sticky) : []), [sticky])
   const timeout = (
     <Seg
       value={sticky?.timeout ?? 0}
@@ -43,7 +62,7 @@ export function Routing({ dials, sticky, save }: { dials: Dial[]; sticky: Sticky
               title="校园内网"
               items={sticky.intranet.ranges}
               onChange={(next, text) => save({ intranet_ranges: next }, text, { intranet_ranges: sticky.intranet.ranges })}
-              dest={<StickyDest sticky={sticky} rules={INTRA_RULES} timeout={timeout} />}
+              dest={<StickyDest sticky={sticky} rules={intraRules} timeout={timeout} />}
               off={!sticky.intranet.enabled}
             />
             <Lane
@@ -65,17 +84,57 @@ export function Routing({ dials, sticky, save }: { dials: Dial[]; sticky: Sticky
           </>
         )}
         {!sticky && <div className="px-1 text-xs text-muted-foreground">加载中…</div>}
-        <Lane n={3} icon={<Shuffle className="h-3.5 w-3.5" />} title="其余流量" items={[]} dest={<Balance dials={dials} live={live.length} />} />
+        <Lane
+          n={3}
+          icon={<Shuffle className="h-3.5 w-3.5" />}
+          title="其余流量"
+          items={[]}
+          dest={<Balance dials={dials} live={live.length} sticky={sticky} save={save} />}
+        />
       </div>
     </section>
   )
 }
 
-function Balance({ dials, live }: { dials: Dial[]; live: number }) {
+function Balance({
+  dials,
+  live,
+  sticky,
+  save,
+}: {
+  dials: Dial[]
+  live: number
+  sticky: Sticky | null
+  save: SaveSticky
+}) {
   const pct = Math.round(100 / Math.max(1, live))
+  const mode: BalanceMode = sticky?.balance?.mode ?? 'random'
+  const active = sticky?.balance?.active
+  const outOfSync = live >= 2 && !!active && active !== 'single' && active !== 'none' && active !== mode
   return (
     <div>
-      <div className="mb-1.5 text-xs text-muted-foreground">每个新连接分到一条在线的线</div>
+      <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>{mode === 'round_robin' ? '每个新连接按顺序轮流分到下一条在线的线' : '每个新连接随机分到一条在线的线'}</span>
+        {sticky && (
+          <Seg
+            value={mode}
+            onChange={(v) =>
+              save(
+                { balance_mode: v },
+                v === 'round_robin' ? '已热切换为顺序回环分配' : '已热切换为随机均衡分配',
+                { balance_mode: mode },
+              )
+            }
+            opts={BALANCE_OPTS}
+          />
+        )}
+        {outOfSync && (
+          <span className="flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-300">
+            <TriangleAlert className="h-3 w-3" />
+            内核待同步 ({active})
+          </span>
+        )}
+      </div>
       <div className="flex gap-[2px]">
         {dials.map((d) => {
           const on = d.online && !d.stopped

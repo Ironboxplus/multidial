@@ -207,3 +207,30 @@ class TestLogBuffer:
         assert (tmp_path / "multidial.log.1").exists()
         # current log stays bounded near max_bytes (rotation happened)
         assert p.stat().st_size < 200 * 3
+
+    def test_concurrent_control_store_saves_do_not_corrupt_or_lose_updates(self, tmp_path):
+        import json, threading
+        p = tmp_path / "control.json"
+        cs = ControlStore(path=str(p))
+        for i in range(6):
+            cs.register(f"dial{i}", account="acct_a", slot=i, index=i)
+        errors = []
+
+        def worker(idx: int):
+            try:
+                for step in range(25):
+                    cs.set_mark(f"dial{idx}", f"m-{idx}-{step}")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        assert list(tmp_path.glob("*.tmp")) == []
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        for i in range(6):
+            assert raw[f"dial{i}"]["mark"] == f"m-{i}-24"

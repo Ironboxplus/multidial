@@ -250,3 +250,62 @@ class TestEnsureOnline:
         assert res.online is False
         assert res.outcome == AuthOutcome.FAIL_NETWORK
         assert res.detail == "auth fail_network: no response: timeout"
+
+    def test_explicit_fwmark_overrides_slot_formula(self):
+        t = FakeTransport()
+        d = Dialer(_spec(slot=6), Globals(), transport=t, fwmark=0x500)
+        d.probe()
+        assert t.calls[0][3] == 0x500
+
+    def test_connect_bound_socket_closes_fd_on_error(self, monkeypatch):
+        from multidial import dialer as dl_mod
+
+        closed = []
+
+        class FakeSock:
+            def setsockopt(self, *args):
+                raise OSError("bad sockopt")
+
+            def settimeout(self, t):
+                pass
+
+            def connect(self, addr):
+                pass
+
+            def close(self):
+                closed.append(True)
+
+        monkeypatch.setattr(dl_mod.socket, "socket", lambda *a: FakeSock())
+        with pytest.raises(OSError):
+            dl_mod._connect_bound_socket("198.51.100.1", 80, "dial0", 0x100, 3)
+        assert closed == [True]
+
+    def test_transport_uses_https_connection_for_https_urls(self, monkeypatch):
+        from multidial import dialer as dl_mod
+
+        seen = []
+
+        class StubResp:
+            status = 204
+            def read(self):
+                return b""
+
+        class StubHTTPS(dl_mod._DeviceBoundHTTPSConnection):
+            def __init__(self, host, device=None, fwmark=0, **kw):
+                seen.append(("https", host, kw.get("port"), device, fwmark))
+
+            def request(self, *a, **kw):
+                pass
+
+            def getresponse(self):
+                return StubResp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(dl_mod, "_DeviceBoundHTTPSConnection", StubHTTPS)
+        code, body = dl_mod.DeviceBoundTransport().get(
+            "https://portal.example.test/check", device="dial0", fwmark=0x500
+        )
+        assert code == 204 and body == ""
+        assert seen == [("https", "portal.example.test", 443, "dial0", 0x500)]

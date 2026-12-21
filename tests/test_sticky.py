@@ -216,3 +216,176 @@ class TestValidateUpdate:
             sticky.validate_update({}, False)
         with pytest.raises(ValueError):
             sticky.validate_update({"bogus": 1}, False)
+
+
+class TestIfaceMarks:
+    def test_non_contiguous_slots_map_by_mwan3_order(self):
+        uci = _fx("uci_mwan3.txt")
+        marks = sticky.parse_iface_marks(uci)
+        assert marks == {
+            "dial0": 0x100,
+            "dial1": 0x200,
+            "dial2": 0x300,
+            "dial3": 0x400,
+            "dial6": 0x500,
+        }
+
+    def test_leading_native_wan_and_custom_mmx_mask(self):
+        uci = (
+            "mwan3.globals=globals\n"
+            "mwan3.globals.mmx_mask='0x00F0'\n"
+            "mwan3.wan=interface\n"
+            "mwan3.dial0=interface\n"
+            "mwan3.dial6=interface\n"
+        )
+        assert sticky.parse_iface_marks(uci) == {
+            "wan": 0x10,
+            "dial0": 0x20,
+            "dial6": 0x30,
+        }
+        uci_with_rule = (
+            uci
+            + "mwan3.md_svc=rule\n"
+            + "mwan3.md_svc.sticky='1'\n"
+            + "mwan3.md_svc.use_policy='md_balanced'\n"
+        )
+        ipset_txt = "Members:\n192.0.2.10,0x00000030 timeout 200\n"
+        st = sticky.build_status(
+            Globals(), uci_with_rule, "", {"md_svc": ipset_txt}, ""
+        )
+        assert st["pins"] == [
+            {"rule": "md_svc", "client": "192.0.2.10", "device": "dial6", "ttl": 200}
+        ]
+
+
+class TestBalanceMode:
+    def test_detects_random_single_none_and_round_robin_variants(self):
+        mangle = _fx("mangle_broken.txt")
+        assert sticky.parse_balance_mode(mangle) == "random"
+        assert sticky.parse_balance_mode(mangle, policy="wan_only") == "single"
+        assert sticky.parse_balance_mode(mangle, policy="missing") == "none"
+
+        rr_script = sticky.rewrite_policy_balance_script(mangle, mode="round_robin")
+        assert rr_script is not None
+        assert sticky.parse_balance_mode(rr_script) == "round_robin"
+        rr_iptables_s = rr_script.replace(" --packet 0", "")
+        assert sticky.parse_balance_mode(rr_iptables_s) == "round_robin"
+
+        wrong_every = rr_iptables_s.replace("--every 5", "--every 6")
+        assert sticky.parse_balance_mode(wrong_every) == "mixed"
+        wrong_pkt = rr_script.replace("--packet 0", "--packet 1", 1)
+        assert sticky.parse_balance_mode(wrong_pkt) == "mixed"
+
+    def test_rewrite_random_to_round_robin_and_back_is_exact_and_idempotent(self):
+        mangle = _fx("mangle_broken.txt")
+        assert sticky.rewrite_policy_balance_script(mangle, mode="random") is None
+        assert sticky.rewrite_policy_balance_script(
+            mangle, policy="wan_only", mode="round_robin"
+        ) is None
+
+        rr = sticky.rewrite_policy_balance_script(mangle, mode="round_robin")
+        assert rr is not None
+        lines = rr.strip().splitlines()
+        assert lines[0] == "*mangle"
+        assert lines[1] == "-F mwan3_policy_md_balanced"
+        assert lines[-1] == "COMMIT"
+        body = lines[2:-1]
+        assert len(body) == 5
+        assert "--mode nth --every 5 --packet 0" in body[0] and '"dial6 1 5"' in body[0]
+        assert "--mode nth --every 4 --packet 0" in body[1] and '"dial3 1 4"' in body[1]
+        assert "--mode nth --every 3 --packet 0" in body[2] and '"dial2 1 3"' in body[2]
+        assert "--mode nth --every 2 --packet 0" in body[3] and '"dial1 1 2"' in body[3]
+        assert "-m statistic" not in body[4] and '"dial0 1 1"' in body[4]
+
+        assert sticky.rewrite_policy_balance_script(rr, mode="round_robin") is None
+        rr_iptables_s = rr.replace(" --packet 0", "")
+        assert sticky.rewrite_policy_balance_script(rr_iptables_s, mode="round_robin") is None
+
+        back = sticky.rewrite_policy_balance_script(rr_iptables_s, mode="random")
+        assert back is not None
+        assert "--mode nth" not in back
+        assert "--mode random --probability 0.2000000000" in back
+        assert "--mode random --probability 0.5000000000" in back
+        assert sticky.parse_balance_mode(back) == "random"
+        assert sticky.rewrite_policy_balance_script(back, mode="random") is None
+
+    def test_rewrite_preserves_tail_rules_and_rejects_invalid_mode(self):
+        mangle = (
+            _fx("mangle_broken.txt")
+            + "\n-A mwan3_policy_md_balanced -m mark --mark 0x0/0x3f00 -j MARK --set-xmark 0x3f00/0x3f00\n"
+        )
+        rr = sticky.rewrite_policy_balance_script(mangle, mode="round_robin")
+        assert rr is not None
+        lines = rr.strip().splitlines()
+        assert lines[-2].endswith("--set-xmark 0x3f00/0x3f00")
+        assert lines[-1] == "COMMIT"
+
+        with pytest.raises(ValueError):
+            sticky.rewrite_policy_balance_script(mangle, mode="weighted")
+
+    def test_validate_update_and_build_status_balance_mode(self):
+        assert sticky.validate_update({"balance_mode": "round_robin"}, False) == {
+            "balance_mode": "round_robin"
+        }
+        assert sticky.validate_update({"balance_mode": "random"}, False) == {
+            "balance_mode": "random"
+        }
+        with pytest.raises(ValueError):
+            sticky.validate_update({"balance_mode": "bogus"}, False)
+        with pytest.raises(ValueError):
+            sticky.validate_update({"balance_mode": 123}, False)
+
+        glb = Globals(balance_mode="round_robin")
+        st = sticky.build_status(
+            glb, _fx("uci_mwan3.txt"), _fx("mangle_broken.txt"), {}, ""
+        )
+        assert st["balance"] == {"mode": "round_robin", "active": "random"}
+
+    def test_hotplug_awk_rewrites_and_is_idempotent(self):
+        import re
+        import shutil
+        import subprocess
+
+        awk_bin = shutil.which("awk")
+        if not awk_bin:
+            pytest.skip("awk not installed on host")
+        script = (pathlib.Path(__file__).parent.parent / "hotplug" / "17-multidial-sticky").read_text()
+        m = re.search(r"awk '\n(.*?)\n\t\t'\)", script, re.S)
+        assert m, "awk block not found in hotplug/17-multidial-sticky"
+        awk_prog = m.group(1)
+
+        chain_rules = "\n".join(
+            ln for ln in _fx("mangle_broken.txt").splitlines()
+            if ln.startswith("-A mwan3_policy_md_balanced ")
+        ) + "\n"
+        res = subprocess.run([awk_bin, awk_prog], input=chain_rules, text=True, capture_output=True)
+        assert res.returncode == 0, res.stderr
+        assert sticky.parse_balance_mode(res.stdout) == "round_robin"
+        assert "*mangle\n-F mwan3_policy_md_balanced\n" in res.stdout
+        assert res.stdout.strip().endswith("COMMIT")
+
+        rr_lines = "\n".join(
+            ln for ln in res.stdout.splitlines() if ln.startswith("-A ")
+        ) + "\n"
+        res2 = subprocess.run([awk_bin, awk_prog], input=rr_lines, text=True, capture_output=True)
+        assert res2.returncode == 2 and res2.stdout == ""
+        res3 = subprocess.run(
+            [awk_bin, awk_prog],
+            input=rr_lines.replace(" --packet 0", ""),
+            text=True,
+            capture_output=True,
+        )
+        assert res3.returncode == 2 and res3.stdout == ""
+
+        res_bad_pkt = subprocess.run(
+            [awk_bin, awk_prog],
+            input=rr_lines.replace("--packet 0", "--packet 1", 1),
+            text=True,
+            capture_output=True,
+        )
+        assert res_bad_pkt.returncode == 0, res_bad_pkt.stderr
+        assert sticky.parse_balance_mode(res_bad_pkt.stdout) == "round_robin"
+
+        single = chain_rules.splitlines()[-1] + "\n"
+        res4 = subprocess.run([awk_bin, awk_prog], input=single, text=True, capture_output=True)
+        assert res4.returncode == 2 and res4.stdout == ""
